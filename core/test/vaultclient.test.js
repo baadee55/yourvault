@@ -21,7 +21,7 @@ const session = await import('../../extension/src/session.js');
 const { createAccount, addPasskeySlot } = await import('../src/envelope.js');
 const { sealVault, newItem, unwrapSignSeed } = await import('../src/vault.js');
 const { randomBytes, toB64url } = await import('../src/bytes.js');
-const { buildArchive } = await import('../src/archive.js');
+const { buildArchive, ArchiveError: ArchiveErrorRef } = await import('../src/archive.js');
 
 const now = () => 1_700_000_000;
 
@@ -309,7 +309,9 @@ test('★ saveState は lastSeen を後退させない（巻き戻し検出の�
   await vc.save([newItem({ name: 'B', password: 'q' })], {}, 2); // seq=3
   assert.equal((await store.getLastSeen()).seq, 3);
 
-  // 古い版を書き戻しても基準線は下がらない
+  // 古い版を黙って書き戻そうとしたら、基準線を下げるどころか書き込み自体を断る。
+  // （下げれば巻き戻し検出が死に、下げなければ保存直後から開けない。どちらも不正解なので、
+  //   「意図を明示しない書き込み」を通さないのが正しい）
   const old = sealVault({
     accountId: acc.secrets.accountId,
     vrk: acc.secrets.vrk,
@@ -320,7 +322,7 @@ test('★ saveState は lastSeen を後退させない（巻き戻し検出の�
     meta: {},
   });
   const st = await store.loadState();
-  await store.saveState({ keyset: st.keyset, vault: old });
+  await assert.rejects(() => store.saveState({ keyset: st.keyset, vault: old }), /refusing to store a vault/);
   assert.equal((await store.getLastSeen()).seq, 3, 'lastSeen が後退している＝巻き戻し検出が死ぬ');
 
   // 「これを新しい基準にする」と明示した時だけ下がる
@@ -362,6 +364,102 @@ test('★ 別のアカウントの署名鍵を持つファイルは取り込ま�
     () => vc.importBackup(JSON.stringify(doc), true),
     (e) => e.code === 'signkey_mismatch',
   );
+});
+
+test('★ 復旧は巻き戻し検出の基準線を張り直す（自分で書いたレコードを開けなくしない）', async () => {
+  // 完全復旧は「ここから新しい歴史が始まる」操作。基準線を張り直さないと、
+  // この端末が見た版より古いファイルから復旧した瞬間に、いま自分で書いたレコードが
+  // 基準線より下になり、以後の openVault が永久に RollbackError で落ちる。
+  resetDevice();
+  const { acc, signSeed } = await seed();
+  await vc.save([newItem({ name: 'A', password: 'p' })], {}, 1); // seq=2
+  await vc.save([newItem({ name: 'B', password: 'q' })], {}, 2); // seq=3
+  assert.equal((await store.getLastSeen()).seq, 3);
+
+  // 復旧が書くレコードは、ファイルが古ければ基準線より下になりうる
+  const recovered = sealVault({
+    accountId: acc.secrets.accountId,
+    vrk: acc.secrets.vrk,
+    signSeed,
+    keyEpoch: acc.keyset.keyEpoch,
+    seq: 2,
+    items: [],
+    meta: {},
+  });
+  const st = await store.loadState();
+
+  // resetSeen を付け忘れたら、開けない状態を作る前に書き込みを断ること
+  await assert.rejects(
+    () => store.saveState({ keyset: st.keyset, vault: recovered }),
+    /refusing to store a vault/,
+    '基準線より下のレコードを黙って保存している＝保存直後から二度と開けない',
+  );
+  const untouched = await store.loadState();
+  assert.equal(untouched.vault.seq, 3, '断ったのに手元の状態が書き換わっている');
+
+  // 明示すれば通り、基準線も張り直される
+  await store.saveState({ keyset: st.keyset, vault: recovered, resetSeen: true });
+  const after = await store.loadState();
+  assert.ok(
+    after.lastSeen.seq <= after.vault.seq,
+    `基準線(${after.lastSeen.seq}) が保存したレコード(${after.vault.seq}) より先に進んでいる＝二度と開けない`,
+  );
+});
+
+test('★ 封筒だけ差し替えたバックアップは取り込まない（署名は本物のまま）', async () => {
+  // 署名は保管庫レコードにしか掛かっておらず、スロットの封筒は誰も検証していない。
+  // signPublicKey と vault をそのまま残して封筒だけ乱数にしたファイルが通ると、
+  // 手元の唯一の保管庫が開かなくなる。
+  resetDevice();
+  await seed([newItem({ name: 'A', password: 'p' })]);
+  const st = await store.loadState();
+  const good = buildArchive({
+    accountId: st.keyset.accountId,
+    keyset: st.keyset,
+    vault: st.vault,
+    createdAt: now(),
+  });
+
+  const doc = JSON.parse(good);
+  doc.keyset.slots = doc.keyset.slots.map((s) => ({ ...s, encKemSeed: toB64url(randomBytes(64)) }));
+  delete doc.digest;
+
+  await assert.rejects(
+    () => vc.importBackup(JSON.stringify(doc), true),
+    (e) => e.code === 'slot_mismatch',
+    '封筒を差し替えたファイルが通っている',
+  );
+  const after = await store.loadState();
+  assert.equal(after.keyset.slots[0].encKemSeed, st.keyset.slots[0].encKemSeed, '手元の保管庫が壊れている');
+});
+
+test('★ 鍵の世代と保管庫の世代が食い違うバックアップは取り込まない', async () => {
+  resetDevice();
+  await seed([newItem({ name: 'A', password: 'p' })]);
+  const st = await store.loadState();
+  const doc = JSON.parse(
+    buildArchive({ accountId: st.keyset.accountId, keyset: st.keyset, vault: st.vault, createdAt: now() }),
+  );
+  doc.keyset.keyEpoch = doc.keyset.keyEpoch + 1; // 別世代の keyset を継ぎ合わせた形
+  delete doc.digest;
+
+  await assert.rejects(
+    () => vc.importBackup(JSON.stringify(doc), true),
+    (e) => e.code === 'epoch_mismatch' || e.code === 'slot_mismatch',
+  );
+});
+
+test('★ 署名鍵の封筒が欠けたバックアップは、取り込む前に弾く', async () => {
+  resetDevice();
+  await seed();
+  const st = await store.loadState();
+  const doc = JSON.parse(
+    buildArchive({ accountId: st.keyset.accountId, keyset: st.keyset, vault: st.vault, createdAt: now() }),
+  );
+  delete doc.keyset.encSignSeed; // これが無いと解錠のたびに意味不明な型エラーで死ぬ
+  delete doc.digest;
+
+  await assert.rejects(() => vc.importBackup(JSON.stringify(doc), true), ArchiveErrorRef);
 });
 
 test('★ 知らない解錠経路が増えるバックアップは、確認なしに取り込まない', async () => {

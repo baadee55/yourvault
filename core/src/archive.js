@@ -44,8 +44,15 @@
 import { sha256 } from '@noble/hashes/sha2.js';
 import { u8, toB64url, bytesToUtf8 } from './bytes.js';
 
-/** seq / keyEpoch の上限。毒された値で保管庫が読み取り専用になるのを防ぐ。 */
+/** seq の上限。毒された値で保管庫が読み取り専用になるのを防ぐ。 */
 const MAX_SEQ = 2 ** 40;
+/**
+ * keyEpoch の上限。
+ * ★ AAD と署名対象は keyEpoch を **u32be** で書くので、2^32-1 を超えると
+ *   そもそも符号化できずに RangeError になる。ここで正しい理由で弾いておかないと、
+ *   ずっと後ろで「署名が検証できません」という誤った説明になる（監査で検出）。
+ */
+const MAX_EPOCH = 0xffffffff;
 
 /**
  * ★ 変更禁止。既に書き出したバックアップファイルの識別子。
@@ -132,7 +139,12 @@ export function parseArchive(text) {
   if (typeof doc.keyset.signPublicKey !== 'string' || !doc.keyset.signPublicKey) {
     throw new ArchiveError('署名鍵が入っていません。壊れたバックアップの可能性があります');
   }
-  if (!Number.isSafeInteger(doc.keyset.keyEpoch) || doc.keyset.keyEpoch < 1) {
+  // ★ encSignSeed が無いと、取り込みは通るのに解錠のたび unwrapSignSeed が
+  //   意味の分からない型エラーで死ぬ（監査で検出）。ここで弾く。
+  if (typeof doc.keyset.encSignSeed !== 'string' || !doc.keyset.encSignSeed) {
+    throw new ArchiveError('署名鍵の封筒が入っていません。壊れたバックアップの可能性があります');
+  }
+  if (!Number.isSafeInteger(doc.keyset.keyEpoch) || doc.keyset.keyEpoch < 1 || doc.keyset.keyEpoch > MAX_EPOCH) {
     throw new ArchiveError('keyset.keyEpoch が不正です');
   }
 
@@ -147,7 +159,9 @@ export function parseArchive(text) {
     for (const k of ['kdfSalt', 'encKemSeed', 'check', 'encKemPub', 'kemCt', 'encVrk']) {
       if (typeof s[k] !== 'string' || !s[k]) throw new ArchiveError(`封筒の ${k} が欠けています`);
     }
-    if (!Number.isSafeInteger(s.keyEpoch) || s.keyEpoch < 1) throw new ArchiveError('封筒の keyEpoch が不正です');
+    if (!Number.isSafeInteger(s.keyEpoch) || s.keyEpoch < 1 || s.keyEpoch > MAX_EPOCH) {
+      throw new ArchiveError('封筒の keyEpoch が不正です');
+    }
   }
   if (!slots.some((s) => s.type === 'recovery')) {
     throw new ArchiveError('復旧用の封筒がありません。壊れたバックアップの可能性があります');
@@ -158,7 +172,7 @@ export function parseArchive(text) {
     // ★ 上限も見る。MAX_SAFE_INTEGER 近傍の seq を書き込まれると、
     //   その後 save() が seq+1 を作れず保管庫が永久に読み取り専用になる（監査で検出）。
     if (!Number.isSafeInteger(v.seq) || v.seq < 1 || v.seq > MAX_SEQ) throw new ArchiveError('vault.seq が不正です');
-    if (!Number.isSafeInteger(v.keyEpoch) || v.keyEpoch < 1 || v.keyEpoch > MAX_SEQ) {
+    if (!Number.isSafeInteger(v.keyEpoch) || v.keyEpoch < 1 || v.keyEpoch > MAX_EPOCH) {
       throw new ArchiveError('vault.keyEpoch が不正です');
     }
     if (typeof v.blob !== 'string' || typeof v.sig !== 'string') throw new ArchiveError('vault の形式が不正です');

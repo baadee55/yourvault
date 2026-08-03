@@ -383,6 +383,9 @@ export function createAccount({ accountId: givenAccountId, prfOutput, deviceSecr
     },
   });
 
+  // 署名鍵の副産物（ML-DSA 秘密鍵 4032B）を残さない。
+  // seed は呼び出し側に返すので触らない＝Ed25519 側も触らない（同じバッファ）。
+  pq.cleanSignKeys(signKp);
   clean(passkeyKek, recoveryKek);
 
   return {

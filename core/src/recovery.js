@@ -28,6 +28,12 @@ export class RecoveryKeyError extends Error {
   }
 }
 
+/**
+ * 本体（プレフィックスとハイフンを除く）の正しい文字数。
+ * 32B の鍵 + 4B の CRC = 36B = 288bit、Crockford は 1文字 5bit なので ceil(288/5) = 58。
+ */
+const EXPECTED_BODY_CHARS = Math.ceil(((RECOVERY_KEY_LEN + 4) * 8) / 5);
+
 /** 新しい復旧キーを作る。返り値の bytes は使い終わったら clean() すること。 */
 export function generateRecoveryKey() {
   const bytes = randomBytes(RECOVERY_KEY_LEN);
@@ -71,20 +77,28 @@ export function decodeRecoveryKey(text) {
   else if (upper.startsWith(canonPrefix)) body = body.slice(RECOVERY_PREFIX.length);
   else throw new RecoveryKeyError(`recovery key must start with ${RECOVERY_PREFIX}`);
 
+  // ★ 長さは**文字数で**見る。
+  //   バイト数で見ると、Crockford は 1 文字 5bit なので端数ぶんの余裕があり、
+  //   末尾に 1〜2 文字ゴミが付いても同じ 36 バイトに落ちて「成功」してしまう
+  //   （余った bit は CRC の対象外なので検算も通る。監査で実測）。
+  //   正しい長さはちょうど 36 バイト = 288bit = 58 文字。
+  const raw = body.replace(/-/g, '');
+  if (raw.length !== EXPECTED_BODY_CHARS) {
+    throw new RecoveryKeyError(
+      raw.length < EXPECTED_BODY_CHARS
+        ? 'recovery key is too short'
+        : 'recovery key is too long — 余分な文字が混ざっています',
+    );
+  }
+
   let payload;
   try {
     payload = fromCrockford(body);
   } catch (e) {
     throw new RecoveryKeyError(`invalid character in recovery key: ${e.message}`);
   }
-  // ★ 下限だけでなく上限も見る。以前は 36 バイト以上なら何でも通ったので、
-  //   二重貼り付けが「成功」してしまい、利用者には理由が分からなかった。
   if (payload.length < RECOVERY_KEY_LEN + 4) {
     throw new RecoveryKeyError('recovery key is too short');
-  }
-  if (payload.length > RECOVERY_KEY_LEN + 4 + 1) {
-    // +1 は Crockford の端数ビットぶん
-    throw new RecoveryKeyError('recovery key is too long — 余分な文字が混ざっています');
   }
   const key = payload.subarray(0, RECOVERY_KEY_LEN);
   const want = payload.subarray(RECOVERY_KEY_LEN, RECOVERY_KEY_LEN + 4);

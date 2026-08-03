@@ -117,6 +117,17 @@ export async function saveState({ keyset, vault, markDirty = true, resetSeen = f
       !!cur && (vault.keyEpoch < cur.keyEpoch || (vault.keyEpoch === cur.keyEpoch && vault.seq < cur.seq));
     if (!goesBack || resetSeen) {
       entries.push([K_LASTSEEN, { seq: vault.seq, keyEpoch: vault.keyEpoch }]);
+    } else {
+      // ★ 仕掛け（tripwire）: ここに来たら、これから保存するレコードが基準線より下なのに
+      //   基準線を張り直す指示が無い＝**保存した直後から二度と開けない状態**になる。
+      //   openVault は毎回 lastSeen と突き合わせるので、以後ずっと RollbackError。
+      //   実際に recoverFrom で resetSeen を付け忘れてこれを作り込んだ（監査で検出）。
+      //   黙って壊すくらいなら書き込みを断る。手元の状態はそのまま残る。
+      throw new Error(
+        `localstore: refusing to store a vault (seq ${vault.seq}, epoch ${vault.keyEpoch}) ` +
+          `below the rollback baseline (seq ${cur.seq}, epoch ${cur.keyEpoch}) without resetSeen — ` +
+          'it would be unopenable. Pass resetSeen:true if this is a deliberate restore.',
+      );
     }
   }
 

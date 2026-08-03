@@ -329,7 +329,11 @@ export function unwrapSignSeed(accountId, vrk, keyset) {
   });
   clean(sub.signSeedWrap);
 
-  const derived = pq.signKeygen(seed).publicKey;
+  // 公開鍵しか要らないので、副産物の ML-DSA 秘密鍵は消す（Ed25519 側は seed と
+  // 同じバッファなので触らない。詳細は pq.cleanSignKeys）
+  const kp = pq.signKeygen(seed);
+  const derived = kp.publicKey;
+  pq.cleanSignKeys(kp);
   const claimed = fromB64url(keyset.signPublicKey ?? '');
   if (claimed.length !== derived.length || !claimed.every((b, i) => b === derived[i])) {
     clean(seed);

@@ -451,6 +451,43 @@ export async function importBackup(text, force = false) {
         'bad_signature',
       );
     }
+    // keyset と vault の世代が食い違うファイルを入れない。
+    // 両方が本物でも、別々の世代を継ぎ合わせると開かない保管庫ができあがる。
+    if (inc.vault.keyEpoch !== inc.keyset.keyEpoch) {
+      throw new ArchiveError(
+        'このバックアップは、鍵の世代と保管庫の世代が食い違っています（継ぎ合わされた可能性があります）。',
+        'epoch_mismatch',
+      );
+    }
+  }
+
+  // ★ 手元に同じスロットがあるなら、**KEK 層は1バイトも変わらないはず**。
+  //
+  //   署名は保管庫レコードにしか掛かっておらず、スロットの封筒は誰も検証していない。
+  //   そのため「signPublicKey と vault はそのまま・封筒だけ乱数」というファイルが
+  //   `applied:true` で通り、手元の唯一の保管庫が開かなくなる（監査で検出。
+  //   前回のコミットで塞いだと書いたが、塞げていたのは vault レコード側だけだった）。
+  //
+  //   鍵を持たなくても効く検査がひとつある: `kdfSalt` / `encKemSeed` / `check` は
+  //   KEK 層で、ローテーションでは**触らない**と決めてある（envelope.js の設計）。
+  //   つまり同じスロットなら世代が変わっても byte 一致していなければおかしい。
+  //   一致しないなら、そのファイルは改変されているか別物。
+  //   （この端末が知らないスロットは比べようがない＝gainedSlots として人に見せる）
+  if (state.keyset) {
+    const curBySlot = new Map((state.keyset.slots ?? []).map((s) => [slotKey(s), s]));
+    for (const s of inc.keyset.slots ?? []) {
+      const cur = curBySlot.get(slotKey(s));
+      if (!cur) continue;
+      for (const f of ['kdfSalt', 'encKemSeed', 'check']) {
+        if (s[f] !== cur[f]) {
+          throw new ArchiveError(
+            'このバックアップの解錠スロットが、この端末にあるものと食い違っています' +
+              '（壊れているか、改変されています）。取り込みを中止しました。',
+            'slot_mismatch',
+          );
+        }
+      }
+    }
   }
 
   await store.saveState({
@@ -586,6 +623,12 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device', {
     const kek = kekForPasskeySlot(prf, deviceSecret, x, accountId);
     try {
       return checkSlot(accountId, x, kek);
+    } catch {
+      // ★ 壊れたレコード（base64url でない check 等）だと checkSlot は例外を投げる。
+      //   ここで外へ逃がすと登録そのものが中断し、この関数が塞いだはずの
+      //   「案内どおり操作しても永久に進めない」状態が再発する（監査で検出）。
+      //   開けないのだから死骸として扱えばよい。
+      return false;
     } finally {
       clean(kek);
     }
@@ -837,7 +880,12 @@ async function recoverFrom({ accountIdB64, keyset: srcKeyset, vault: srcVault, r
     meta,
   });
 
-  await store.saveState({ keyset: rotated.keyset, vault });
+  // ★ 完全復旧は「ここから新しい歴史が始まる」操作なので、巻き戻し検出の基準線も張り直す。
+  //   これを付け忘れると、この端末が見た版より古いファイルから復旧した瞬間に
+  //   **いま自分で書いたレコードが基準線より下**になり、以後の openVault が
+  //   永久に RollbackError で落ちる＝復旧したのに二度と開けない（監査で検出）。
+  //   利用者は既に「古いファイルで復旧する」と明示的に確認している。
+  await store.saveState({ keyset: rotated.keyset, vault, resetSeen: true });
   await session.setUnlocked({
     vrk: rotated.vrk,
     accountId,
