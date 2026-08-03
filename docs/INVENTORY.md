@@ -3,8 +3,8 @@
 `node scripts/inventory.mjs --write` で作り直す。
 内容はすべてコードから導出しているので、コードを変えればここも変わる。
 
-- ソースファイル: 25 本
-- テスト: 153 件（うち退行防止 ★ が 21 件）
+- ソースファイル: 26 本
+- テスト: 157 件（うち退行防止 ★ が 24 件）
 - 宣言されている不変条件: 11 件
 
 ## サブシステムと正典ファイル
@@ -37,20 +37,21 @@
 | `core/src/kdf.js` | 120 | derive, deriveSub, deriveKekPasskey, deriveKekRecovery, ARGON2_PARAMS, deriveRecoveryAuth |
 | `core/src/pq.js` | 198 | KEM, KEM_SEED_LEN, KEM_PUBKEY_LEN, KEM_CIPHERTEXT_LEN, KEM_SHARED_LEN, SIGN_SEED_LEN, ED25519_SIG_LEN, MLDS… |
 | `core/src/recovery.js` | 195 | RECOVERY_PREFIX, RECOVERY_KEY_LEN, RecoveryKeyError, generateRecoveryKey, encodeRecoveryKey, decodeRecovery… |
-| `core/src/vault.js` | 347 | ITEM_TYPES, newItem, sealItem, openItem, sealVault, RollbackError, SignatureError, openVault, verifyVaultRe… |
+| `core/src/vault.js` | 378 | ITEM_TYPES, newItem, sealItem, openItem, sealVault, RollbackError, SignatureError, openVault, vaultTag, ver… |
 | `extension/src/device.js` | 187 | DeviceSecretLostError, getDeviceSecret, getDeviceId, resetDeviceSecret, forgetDevice |
-| `extension/src/i18n.js` | 630 | LANGS, setLang, getLang, initLang, saveLang, t, applyDom |
-| `extension/src/localstore.js` | 186 | loadState, hasAccount, saveState, markBackedUp, getBackupState, getLastSeen, noteSeen, wipe |
+| `extension/src/i18n.js` | 652 | LANGS, setLang, getLang, initLang, saveLang, t, applyDom |
+| `extension/src/localstore.js` | 189 | loadState, hasAccount, saveState, markBackedUp, getBackupState, getLastSeen, noteSeen, wipe |
 | `extension/src/passkey.js` | 417 | PasskeyError, rpId, selfTest, normalizePrf, createPasskeyWithPrf, assertWithPrf, signalRemoved |
 | `extension/src/session.js` | 149 | DEFAULT_LOCK_MINUTES, setUnlocked, getUnlocked, touch, lock, isUnlocked, lockMinutes, setLockMinutes |
 | `extension/src/sw.js` | 243 | — |
 | `extension/src/ui/popup.js` | 107 | — |
-| `extension/src/ui/vault.js` | 853 | — |
-| `extension/src/vaultclient.js` | 951 | hasAccount, register, unlock, unlockFromSession, ConflictError, save, VaultTooLargeError, makeBackup, noteB… |
+| `extension/src/ui/vault.js` | 859 | — |
+| `extension/src/vaultclient.js` | 980 | hasAccount, register, unlock, unlockFromSession, ConflictError, save, VaultTooLargeError, makeBackup, noteB… |
 | `scripts/build-extension.mjs` | 117 | — |
+| `scripts/extension-key.mjs` | 63 | parseExtensionKey, extensionIdFromKey |
 | `scripts/fix-extension-id.mjs` | 121 | extensionIdFromDer |
 | `scripts/inventory.mjs` | 173 | — |
-| `scripts/verify-guards.mjs` | 299 | — |
+| `scripts/verify-guards.mjs` | 452 | — |
 
 ## 不変条件 → それを守るテスト
 
@@ -68,23 +69,23 @@
 
 ### `extension/src/localstore.js`
 
-- **lastSeen（巻き戻し検出の基準線）を resetSeen 無しで後退させない**（extension/src/localstore.js:106）
+- **lastSeen（巻き戻し検出の基準線）を resetSeen 無しで後退させない**（extension/src/localstore.js:108）
   - ✅ `★ saveState は lastSeen を後退させない（巻き戻し検出の基準線を守る）`
-- **基準線より下のレコードは、resetSeen が無ければ**保存自体を断る****（extension/src/localstore.js:109）
+- **基準線より下のレコードは、resetSeen が無ければ**保存自体を断る****（extension/src/localstore.js:111）
   - ✅ `★ 復旧は巻き戻し検出の基準線を張り直す（自分で書いたレコードを開けなくしない）`
 
 ### `extension/src/vaultclient.js`
 
-- **手元の状態を書き換える前に、鍵無しでできる検証を全部通す**（extension/src/vaultclient.js:366）
+- **手元の状態を書き換える前に、鍵無しでできる検証を全部通す**（extension/src/vaultclient.js:367）
   - ✅ `★ 署名が合わないバックアップは取り込まない（保存する前に弾く）`
-- **アカウントの同一性（signPublicKey）が違うファイルは取り込まない**（extension/src/vaultclient.js:370）
+- **アカウントの同一性（signPublicKey）が違うファイルは取り込まない**（extension/src/vaultclient.js:371）
   - ✅ `★ 別のアカウントの署名鍵を持つファイルは取り込まない`
-- **手元にもあるスロットの KEK 層（kdfSalt/encKemSeed/check）は byte 一致すること**（extension/src/vaultclient.js:373）
+- **手元にもあるスロットの KEK 層（kdfSalt/encKemSeed/check）は byte 一致すること**（extension/src/vaultclient.js:374）
   - ✅ `★ 封筒だけ差し替えたバックアップは取り込まない（署名は本物のまま）`
-- **keyset と vault の世代が食い違うファイルは取り込まない**（extension/src/vaultclient.js:377）
+- **keyset と vault の世代が食い違うファイルは取り込まない**（extension/src/vaultclient.js:378）
   - ✅ `★ 鍵の世代と保管庫の世代が食い違うバックアップは取り込まない`
-- **解錠経路が**増える**場合も、消える場合と同様に人間の確認を要求する**（extension/src/vaultclient.js:380）
+- **解錠経路が**増える**場合も、消える場合と同様に人間の確認を要求する**（extension/src/vaultclient.js:381）
   - ✅ `★ 知らない解錠経路が増えるバックアップは、確認なしに取り込まない`
-- **取り込んだ直後は「未バックアップ」にする（どのファイルとも一致しないため）**（extension/src/vaultclient.js:384）
+- **取り込んだ直後は「未バックアップ」にする（どのファイルとも一致しないため）**（extension/src/vaultclient.js:385）
   - ✅ `★ 取り込んだ直後は「未バックアップ」になる（緑のまま嘘をつかない）`
 

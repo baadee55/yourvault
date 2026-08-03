@@ -407,6 +407,60 @@ test('★ 復旧は巻き戻し検出の基準線を張り直す（自分で書�
   );
 });
 
+// @guards-removal extension/src/vaultclient.js :: const forked = !!seen?.tag
+test('★ 同じ版番号の別系統（フォーク）は、確認なしに取り込まない', async () => {
+  // 2台が同じ版から分岐して両方 seq を +1 すると起きる。署名も世代も KEK 層も正しいので
+  // 他のどの検査にも掛からず、取り込むとこちら側の変更が警告ゼロで消える。
+  resetDevice();
+  const { acc, signSeed } = await seed();
+  await vc.save([newItem({ name: 'こちらの変更', password: 'p' })], {}, 1); // seq=2
+  const st = await store.loadState();
+
+  // 別系統の seq=2（中身が違う）
+  const other = sealVault({
+    accountId: acc.secrets.accountId,
+    vrk: acc.secrets.vrk,
+    signSeed,
+    keyEpoch: acc.keyset.keyEpoch,
+    seq: 2,
+    items: [newItem({ name: '向こうの変更', password: 'q' })],
+    meta: {},
+  });
+  const text = buildArchive({
+    accountId: st.keyset.accountId,
+    keyset: st.keyset,
+    vault: other,
+    createdAt: now(),
+  });
+
+  const res = await vc.importBackup(text, false);
+  assert.equal(res.applied, false, '同じ版番号の別系統を黙って適用している＝こちらの変更が消える');
+  assert.equal(res.forked, true);
+
+  const after = await store.loadState();
+  assert.equal(after.vault.blob, st.vault.blob, '止めたはずなのに手元の保管庫が書き換わっている');
+});
+
+// @guards-removal extension/src/vaultclient.js :: 'no_vault',
+test('★ 中身の無いバックアップで手元の保管庫を消させない', async () => {
+  // 実ファイルから "vault" を null にするだけで作れる（digest は任意項目で作り直せる）。
+  // 強制取り込みすると保管庫レコードごと消え、その後の端末追加は空の保管庫に成功するので
+  // 巻き戻し用の控えも発動しない。
+  resetDevice();
+  await seed([newItem({ name: 'A', password: 'p' })]);
+  const st = await store.loadState();
+  const text = buildArchive({
+    accountId: st.keyset.accountId,
+    keyset: st.keyset,
+    vault: null,
+    createdAt: now(),
+  });
+
+  await assert.rejects(() => vc.importBackup(text, true), (e) => e.code === 'no_vault');
+  const after = await store.loadState();
+  assert.ok(after.vault, '手元の保管庫が消えている');
+});
+
 test('★ 封筒だけ差し替えたバックアップは取り込まない（署名は本物のまま）', async () => {
   // 署名は保管庫レコードにしか掛かっておらず、スロットの封筒は誰も検証していない。
   // signPublicKey と vault をそのまま残して封筒だけ乱数にしたファイルが通ると、
@@ -425,11 +479,13 @@ test('★ 封筒だけ差し替えたバックアップは取り込まない（�
   doc.keyset.slots = doc.keyset.slots.map((s) => ({ ...s, encKemSeed: toB64url(randomBytes(64)) }));
   delete doc.digest;
 
-  await assert.rejects(
-    () => vc.importBackup(JSON.stringify(doc), true),
-    (e) => e.code === 'slot_mismatch',
-    '封筒を差し替えたファイルが通っている',
-  );
+  // ★ 硬いエラーにはしない（端末を登録し直すと自分の正しいバックアップも
+  //   同じ差分を持つため、拒否すると自分のファイルが永久に取り込めなくなる）。
+  //   「変わった経路」として必ず人に見せ、確認なしには適用しない。
+  const res = await vc.importBackup(JSON.stringify(doc), false);
+  assert.equal(res.applied, false, '封筒を差し替えたファイルが確認なしで通っている');
+  assert.equal(res.changedSlots.length, st.keyset.slots.length);
+
   const after = await store.loadState();
   assert.equal(after.keyset.slots[0].encKemSeed, st.keyset.slots[0].encKemSeed, '手元の保管庫が壊れている');
 });

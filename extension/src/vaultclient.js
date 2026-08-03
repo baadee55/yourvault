@@ -44,6 +44,7 @@ import {
   unwrapSignSeed,
   signPublicKeyFromSeed,
   verifyVaultRecord,
+  vaultTag,
   newItem,
   RollbackError,
   SignatureError,
@@ -401,10 +402,30 @@ export async function importBackup(text, force = false) {
     );
   }
 
+  // ★ 中身の入っていないファイルで、手元の保管庫を消させない。
+  //   バックアップから `"vault": null` の2行を消すだけで作れてしまい（digest は
+  //   任意項目で作り直せる）、強制取り込みすると saveState が保管庫レコードごと
+  //   削除する。しかもその後の「この端末を追加」は空の保管庫に対して成功するので、
+  //   巻き戻し用の控えも発動しない（監査で実測）。
+  if (!inc.vault && state.vault) {
+    throw new ArchiveError(
+      'このバックアップには保管庫の中身が入っていません（解錠経路だけのファイルです）。' +
+        '取り込むとこの端末の中身が消えるため、中止しました。',
+      'no_vault',
+    );
+  }
+
   const incSeq = inc.vault ? inc.vault.seq : 0;
   const incEpoch = inc.vault ? inc.vault.keyEpoch : 0;
   const seen = state.lastSeen;
   const older = !!seen && (incEpoch < seen.keyEpoch || (incEpoch === seen.keyEpoch && incSeq < seen.seq));
+
+  // ★ 同じ番号の**別系統**（フォーク）。2台が同じ版から分岐して両方 seq を +1 すると起きる。
+  //   署名も世代も KEK 層も正しいので他の検査には掛からず、取り込むと
+  //   こちら側の変更が警告ゼロで消える（監査で実測）。古いファイルと同じ扱いで止める。
+  //   （1行に収めてあるのは、この行を消すだけで検出が消える＝退行防止テストが
+  //     「この行が無いと守れない」ことを機械で示せるようにするため）
+  const forked = !!seen?.tag && !!inc.vault && incSeq === seen.seq && incEpoch === seen.keyEpoch && vaultTag(inc.vault) !== seen.tag;
 
   // ★ 「古いか」を seq だけで見ていると、解錠経路の消失を見逃す。
   //   パスキーの追加（addPasskey / enrollThisDevice）は **seq を進めない**ので、
@@ -428,16 +449,37 @@ export async function importBackup(text, force = false) {
   //
   //   同時に「失効させたはずのパスキーが、古いバックアップの復元で黙って復活する」
   //   問題も塞がる（同じ「増えた経路」として出る）。
-  const curKeys = new Set((state.keyset?.slots ?? []).map(slotKey));
+  const curBySlot = new Map((state.keyset?.slots ?? []).map((s) => [slotKey(s), s]));
   const gainedSlots = state.keyset
     ? (inc.keyset.slots ?? [])
-        .filter((s) => !curKeys.has(slotKey(s)))
+        .filter((s) => !curBySlot.has(slotKey(s)))
         .map((s) => ({ type: s.type, label: s.deviceLabel ?? null }))
     : [];
 
-  if ((older || lostSlots.length > 0 || gainedSlots.length > 0) && !force) {
+  // ★ 同じ経路なのに KEK 層の中身が違うもの。
+  //
+  //   `kdfSalt` / `encKemSeed` / `check` はローテーションでは触らないと決めてあるので、
+  //   本来ここが変わるのは異常——だが「死んだスロットの置き換え」（＝この端末を
+  //   登録し直した場合）は同じ (credId, deviceId) に**新しい kdfSalt** を振る。
+  //   よって **硬いエラーにはしない**。拒否にすると、登録し直しの前に取った
+  //   自分の正しいバックアップが以後ずっと「改竄されています」になり、
+  //   force でも通らなくなる（監査で検出した退行）。
+  //   署名は保管庫レコードにしか掛かっておらず封筒は誰も検証していないので、
+  //   ここは「鍵を持たずに気づける唯一の場所」ではある。人に見せて判断させる。
+  const changedSlots = state.keyset
+    ? (inc.keyset.slots ?? [])
+        .filter((s) => {
+          const cur = curBySlot.get(slotKey(s));
+          return cur && ['kdfSalt', 'encKemSeed', 'check'].some((f) => s[f] !== cur[f]);
+        })
+        .map((s) => ({ type: s.type, label: s.deviceLabel ?? null }))
+    : [];
+
+  if ((older || forked || lostSlots.length > 0 || gainedSlots.length > 0 || changedSlots.length > 0) && !force) {
     return {
       applied: false,
+      forked,
+      changedSlots,
       older,
       lostSlots,
       gainedSlots,
@@ -482,35 +524,6 @@ export async function importBackup(text, force = false) {
     }
   }
 
-  // ★ 手元に同じスロットがあるなら、**KEK 層は1バイトも変わらないはず**。
-  //
-  //   署名は保管庫レコードにしか掛かっておらず、スロットの封筒は誰も検証していない。
-  //   そのため「signPublicKey と vault はそのまま・封筒だけ乱数」というファイルが
-  //   `applied:true` で通り、手元の唯一の保管庫が開かなくなる（監査で検出。
-  //   前回のコミットで塞いだと書いたが、塞げていたのは vault レコード側だけだった）。
-  //
-  //   鍵を持たなくても効く検査がひとつある: `kdfSalt` / `encKemSeed` / `check` は
-  //   KEK 層で、ローテーションでは**触らない**と決めてある（envelope.js の設計）。
-  //   つまり同じスロットなら世代が変わっても byte 一致していなければおかしい。
-  //   一致しないなら、そのファイルは改変されているか別物。
-  //   （この端末が知らないスロットは比べようがない＝gainedSlots として人に見せる）
-  if (state.keyset) {
-    const curBySlot = new Map((state.keyset.slots ?? []).map((s) => [slotKey(s), s]));
-    for (const s of inc.keyset.slots ?? []) {
-      const cur = curBySlot.get(slotKey(s));
-      if (!cur) continue;
-      for (const f of ['kdfSalt', 'encKemSeed', 'check']) {
-        if (s[f] !== cur[f]) {
-          throw new ArchiveError(
-            'このバックアップの解錠スロットが、この端末にあるものと食い違っています' +
-              '（壊れているか、改変されています）。取り込みを中止しました。',
-            'slot_mismatch',
-          );
-        }
-      }
-    }
-  }
-
   await store.saveState({
     keyset: inc.keyset,
     vault: inc.vault,
@@ -525,6 +538,8 @@ export async function importBackup(text, force = false) {
   return {
     applied: true,
     older,
+    forked,
+    changedSlots,
     lostSlots,
     gainedSlots,
     incoming: { seq: incSeq, keyEpoch: incEpoch },
@@ -655,8 +670,22 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device', {
     }
   });
   if (liveDup) {
+    // ★ ここを「エラー」にしてはいけない（監査で検出した退行）。
+    //
+    //   UI からバックアップを取り込む唯一の経路は「復元 →この端末を追加」で、
+    //   取り込みの直後に必ずこの関数が走る。すると **既に登録済みの端末**では
+    //   毎回ここで throw し、直前の取り込みが巻き戻される＝
+    //   **自分の端末Bで足した項目を、自分の端末Aへ持って来られない**。
+    //   サーバレスでバックアップファイルが唯一の同期手段なのに、同期が不可能になる。
+    //
+    //   実態は「もう登録されている」＝**やることが無い**のであって、失敗ではない。
+    //   取り込んだ中身をそのまま開いて返す。
     clean(prf, recoveryKey);
-    throw new Error('この端末とこのパスキーの組み合わせは既に登録されています');
+    const opened = state.vault
+      ? openVault({ accountId, vrk, signPublicKey: signPub, record: state.vault, lastSeen: state.lastSeen })
+      : { items: [], meta: {} };
+    await session.setUnlocked({ vrk, accountId, signSeed, keyset, vaultRecord: state.vault });
+    return { items: opened.items, meta: opened.meta, seq: state.vault ? state.vault.seq : null };
   }
   const deadIds = new Set(sameId.map((x) => x.encKemSeed));
   const slot = addPasskeySlot({

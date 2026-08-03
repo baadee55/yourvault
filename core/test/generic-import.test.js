@@ -115,7 +115,7 @@ test('意味の分からない列は捨てずに残す（移行で情報を失�
   assert.ok(warnings.some((w) => w.includes('SomethingWeird')));
 });
 
-// @guards-removal core/src/import/generic.js :: if (!map.password && !map.totp) {
+// @guards-removal core/src/import/generic.js :: 'no_password_column',
 test('★ パスワード列が無い CSV は「0件成功」にせず明示的に失敗する', () => {
   // 取り込めたつもりで元ファイルを消される事故を防ぐ
   const raw = csv(['name,url,memo', 'A,https://a.com,hello']);

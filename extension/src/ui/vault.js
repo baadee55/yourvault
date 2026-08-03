@@ -683,6 +683,8 @@ $('rec-go').addEventListener('click', () =>
       const res = await vc.importBackup(restoreArchiveText, false);
       if (!res.applied) {
         if (res.older && !confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
+        // 同じ版番号の別系統。どちらかの変更が必ず消えるので、必ず人に聞く。
+        if (res.forked && !confirm(t('forkedConfirm', res.incoming.seq))) return;
         const slotList = (arr) =>
           arr
             .map((s) => '- ' + (s.type === 'recovery' ? t('slotRecovery') : (s.label || t('slotPasskey'))))
@@ -693,6 +695,10 @@ $('rec-go').addEventListener('click', () =>
         // ★ 増える解錠経路は、消える経路より危ない。必ず人間に見せる。
         if (res.gainedSlots?.length) {
           if (!confirm(t('slotsGainedConfirm', res.gainedSlots.length, slotList(res.gainedSlots)))) return;
+        }
+        // 同じ経路なのに中身が違う（端末を登録し直した後の自分のバックアップなら正常）
+        if (res.changedSlots?.length) {
+          if (!confirm(t('slotsChangedConfirm', res.changedSlots.length, slotList(res.changedSlots)))) return;
         }
         // ★ 上書きする前に、いまの状態を丸ごと控える。
         //   取り込みは破壊的なのに、それを正当化する「端末の追加」はこの後で、

@@ -390,6 +390,28 @@ const M = {
     ja: '自動ロック前に編集していた内容を戻しました。保存し直してください。',
     en: 'Restored what you were editing before the auto-lock. Save it again.',
   },
+  slotsChangedConfirm: {
+    ja: (n, list) =>
+      `このバックアップの解錠経路 ${n} 個が、この端末にあるものと中身が違います:\n${list}\n\n` +
+      '心当たりがあるなら正常です（その端末を登録し直した後に取ったバックアップなど）。\n' +
+      '心当たりが無い場合、そのファイルは壊れているか改変されています。続けますか？',
+    en: (n, list) =>
+      `${n} unlock path(s) in this backup differ from what this device has:\n${list}\n\n` +
+      'This is normal if you re-enrolled that device after taking it. If you do not recognise it, ' +
+      'the file is damaged or has been altered. Continue?',
+  },
+  forkedConfirm: {
+    ja: (seq) =>
+      `⚠️ このバックアップは、この端末と**同じ版番号（${seq}）なのに中身が違います**。\n\n` +
+      '2台が同じ版から別々に編集を続けた状態です。どちらか一方の変更が必ず消えます。\n\n' +
+      '取り込むと、この端末側の変更が失われます。続けますか？\n' +
+      '（先にこの端末のバックアップを保存しておくことを強くおすすめします）',
+    en: (seq) =>
+      `⚠️ This backup has the **same version number (${seq}) but different contents** than this device.\n\n` +
+      'Two devices continued editing from the same version. One side’s changes will be lost.\n\n' +
+      "Importing this discards this device's changes. Continue?\n" +
+      '(Strongly consider saving a backup of this device first.)',
+  },
   settingsTitle: { ja: '設定', en: 'Settings' },
   lockMinutesLabel: { ja: '自動ロックまで（分）', en: 'Auto-lock after (minutes)' },
   lockMinutesSaved: {

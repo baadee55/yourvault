@@ -28,6 +28,8 @@
  * ============================================================================
  */
 
+import { vaultTag } from '../../core/src/vault.js';
+
 const DB_NAME = 'laxdvault';
 const DB_VERSION = 1;
 const STORE = 'state';
@@ -126,7 +128,8 @@ export async function saveState({ keyset, vault, markDirty = true, resetSeen = f
     const goesBack =
       !!cur && (vault.keyEpoch < cur.keyEpoch || (vault.keyEpoch === cur.keyEpoch && vault.seq < cur.seq));
     if (!goesBack || resetSeen) {
-      entries.push([K_LASTSEEN, { seq: vault.seq, keyEpoch: vault.keyEpoch }]);
+      // tag は「同じ seq の別系統」を見分けるための指紋。手元にだけ置く（ファイルには入れない）。
+      entries.push([K_LASTSEEN, { seq: vault.seq, keyEpoch: vault.keyEpoch, tag: vaultTag(vault) }]);
     } else {
       // ★ 仕掛け（tripwire）: ここに来たら、これから保存するレコードが基準線より下なのに
       //   基準線を張り直す指示が無い＝**保存した直後から二度と開けない状態**になる。

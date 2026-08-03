@@ -71,11 +71,53 @@ test('公開用の manifest.base.json に key を焼き込んでいない', asyn
 });
 
 test('ビルド済みなら key が入っていて、妥当な RSA 公開鍵である', () => {
-  if (!isGenerated || manifest.key === undefined) return; // 未ビルド／未固定はここでは問わない
-  assert.equal(typeof manifest.key, 'string');
+  if (!isGenerated) return; // 未ビルドはここでは問わない
+  // ★ 以前は `manifest.key === undefined` でも return していた。
+  //   それは「拡張IDが固定されていないビルドが出来上がった」という
+  //   **まさに検出したい壊れた状態**であり、テストがそこを見逃していた（監査で検出）。
+  assert.equal(typeof manifest.key, 'string', 'ビルド済み manifest.json に key がありません（拡張IDが変わります）');
   assert.ok(manifest.key.length > 300, 'key が短すぎます（RSA 公開鍵の base64 のはず）');
   assert.doesNotThrow(() => Buffer.from(manifest.key, 'base64'));
   assert.ok(Buffer.from(manifest.key, 'base64').length > 250);
+});
+
+test('ビルド済み manifest.json の key が .extension-key.json と一致する', async () => {
+  // 拡張ID＝WebAuthn の RP ID。ここがずれると全パスキーと導出鍵が同時に死ぬ。
+  if (!isGenerated) return;
+  const keyPath = path.join(root, 'extension', '.extension-key.json');
+  let stored;
+  try {
+    stored = JSON.parse(await readFile(keyPath, 'utf8')).key;
+  } catch {
+    return; // 鍵をまだ固定していない環境（公開リポジトリを clone した直後など）
+  }
+  assert.equal(manifest.key, stored, 'manifest.json の key が .extension-key.json と違います（拡張IDが変わります）');
+});
+
+// @guards-removal scripts/extension-key.mjs :: if (!looksLikePublicKey(key)) throw new Error(BAD_KEY_MESSAGE);
+test('★ 壊れた .extension-key.json でビルドを続行させない', async () => {
+  // 以前は「ファイルが無い」と「読めない」を同じ catch で扱っていたため、
+  // 破損時に **key の無い manifest.json を書いて警告だけ出し正常終了**していた。
+  // 拡張ID＝RP ID なので、そのまま読み込むと全パスキーが無効になる。
+  // しかも manifest.json は鍵の復元元でもあるので、上書きで復元経路まで潰す。
+  const { parseExtensionKey } = await import('../../scripts/extension-key.mjs');
+
+  // ファイルがまだ無い＝正常。null を返す（＝未固定ビルド）
+  assert.equal(parseExtensionKey(null), null);
+
+  // 壊れている・妥当でないものは **必ず落とす**（黙って null を返さない）
+  for (const bad of ['', '{', '{"key":null}', '{"key":123}', '{"key":"not base64!!"}', '{"key":"c2hvcnQ="}']) {
+    assert.throws(() => parseExtensionKey(bad), Error, `壊れた入力を通している: ${bad}`);
+  }
+
+  // 本物の鍵は通る
+  const keyPath = path.join(root, 'extension', '.extension-key.json');
+  try {
+    const text = await readFile(keyPath, 'utf8');
+    assert.equal(parseExtensionKey(text), JSON.parse(text).key);
+  } catch (e) {
+    if (e?.code !== 'ENOENT') throw e; // 未固定の環境ではここは飛ばす
+  }
 });
 
 test('manifest が参照するファイルが実在する', async () => {

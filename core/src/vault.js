@@ -232,6 +232,20 @@ export function openVault({ accountId, vrk, signPublicKey, record, lastSeen }) {
         `server returned an older vault (seq ${record.seq} < ${lastSeen.seq}, epoch ${record.keyEpoch})`,
       );
     }
+    // ★ 同じ番号の**別系統**を弾く。
+    //   seq と keyEpoch だけでは「2台が同じ版から分岐した」を見分けられず、
+    //   相手側のファイルを取り込むとこちらの変更が警告なしに消える（監査で実測）。
+    //   tag は手元にしか無い値なので、ファイル形式は一切変わらない。
+    //   古いローカル状態には tag が無いので、その時は従来どおり通す。
+    if (lastSeen.tag && record.seq === lastSeen.seq && record.keyEpoch === lastSeen.keyEpoch) {
+      if (vaultTag(record) !== lastSeen.tag) {
+        throw new RollbackError(
+          `different vault at the same seq (${record.seq}, epoch ${record.keyEpoch}) — ` +
+            'this is a fork: two devices continued from the same version. ' +
+            'Applying it would discard whichever side is not in this file.',
+        );
+      }
+    }
   }
 
   const sub = subKeys(vrk, accountId);
@@ -260,6 +274,23 @@ export function openVault({ accountId, vrk, signPublicKey, record, lastSeen }) {
  *
  * @returns {boolean} 検証できたときだけ true（例外は投げない）
  */
+/**
+ * このレコードを一意に指す短い指紋。**ローカルにしか置かない**（ファイルには入れない）。
+ *
+ * ★ なぜ要るか
+ *   巻き戻し検出は seq と keyEpoch しか見ていないので、**同じ seq の別系統**は
+ *   素通りする。サーバが無くバックアップファイルが唯一の同期手段なので、
+ *   「2台が同じ版から分岐して、どちらも seq を +1 した」は異常系ではなく**日常**。
+ *   その状態で相手側のファイルを取り込むと、こちらの変更が**警告ゼロで消える**
+ *   （署名も世代も KEK 層も全部正しいので、他のどの検査にも掛からない。監査で実測）。
+ *   署名は (accountId, seq, keyEpoch, blob) 全体に掛かっているので、その指紋を
+ *   持っておけば「同じ番号だが中身が違う」を見分けられる。
+ */
+export function vaultTag(record) {
+  if (!record || typeof record.sig !== 'string') return null;
+  return toB64url(sha256(u8(record.sig)));
+}
+
 export function verifyVaultRecord({ accountId, signPublicKey, record }) {
   try {
     if (!record || typeof record.blob !== 'string' || typeof record.sig !== 'string') return false;

@@ -5,135 +5,82 @@
  *
  * ★ なぜ要るか
  *   修正を入れたあとテストを書くと、**自分が直した所をちょうど通る**テストになりがちで、
- *   通っても何も保証していない。実際にそれをやった:
- *   「封筒を乱数にしたファイルを弾くようにした」とコミットに書いたが、テストは
- *   自分が検査したフィールドだけを壊していて、別の壊し方は素通りしていた。
+ *   通っても何も保証していない。守っていることの唯一の証拠は
+ *   「**修正前のコードなら落ちる**」こと。ここではそれを実際に走らせて確かめる。
  *
- *   守っていることの唯一の証拠は「**修正前のコードなら落ちる**」こと。
- *   ここではそれを実際に走らせて確かめる。
+ * ★ この道具自身が嘘をついた（2026-08-03・監査で検出）
+ *   初版は「TAP に出てこなかった＝ファイルごと死んだ＝守っている」と数えていた。
+ *   ところが Node は **読み込みに失敗したファイルについては1行しか出さず、
+ *   その中のテストは1件も TAP に現れない**（実測）。つまり基準時点に無かった
+ *   シンボルを1つ import しただけで、**同じファイルの ★ が全部「守っている」に化ける**。
+ *   `vaultclient.test.js` だけで13件が一度に無検証で通っていた。
+ *   さらに `{ todo: true }`（＝本体が走らない）も `not ok … # TODO` として
+ *   「落ちた」に数えていた。
  *
- * ── やること ────────────────────────────────────────────────────────────────
- *   1. ★ 付きテストごとに「そのテストを追加したコミット」を git log -S で特定し、
- *      その **親コミット**（＝修正が入る直前の状態）を基準にする。
- *      ★ 基準を1点に固定してはいけない。テストごとに守っている対象が違うので、
- *        「公開時点」などを一律に使うと、それ以前に直したバグのテストが
- *        「通ってしまった＝守っていない」と誤判定される（実際に誤判定した）。
- *   2. その基準の作業ツリーを git worktree で取り出す（＝修正前のソース）
- *   3. そこへ **いまのテストだけ** を上書きコピーする
- *   4. テストを走らせ、★ が **落ちること** を確認する
+ *   → **分からないものは「守っている」にしない**。判定不能として報告し、終了コードも 1 にする。
+ *     道具が「たぶん大丈夫」を言い始めたら、道具である意味が無い。
  *
- *   ★ を付けるのは「これは退行防止（regression guard）だ」と主張するテストだけ。
- *   主張した以上、修正前に落ちなければ嘘なので、ここで落ちる。
- *   正常系の動作確認テスト（「復旧できる」等）に ★ を付けないこと。
+ * ── 判定 ────────────────────────────────────────────────────────────────────
+ *   基準（修正前）で走らせて:
+ *     落ちた                        → 守っている
+ *     通った                        → ✗ 守っていない（★を外すか、書き直す）
+ *     todo / skip                   → ? 判定不能（本体が走っていない）
+ *     TAP に出ない                  → ? 判定不能
+ *        例外: そのファイル自体が「読み込み失敗」で落ちていて、かつ
+ *              **そのファイルの ★ がその1件だけ**なら、守っていると数える
+ *   さらに **現在のコードでは通ること**も確認する（片側だけでは退行防止にならない）。
+ *
+ * ── 書き方 ──────────────────────────────────────────────────────────────────
+ *   退行防止テストの名前の先頭に `★` を付ける。正常系の確認には付けない。
+ *   最初のコミットで入ったテスト（親コミットが無い）は、テストの直前に:
+ *     // @guards-removal <リポジトリルートからの相対パス> :: <消す行に含まれる文字列>
+ *   と書く。その行を削って落ちることで証明する。
+ *   削除後に **構文が壊れていないこと**を `node --check` で確認する
+ *   （壊れたら「意味を消した」のではなく「ファイルを壊した」だけなので証拠にならない）。
  *
  * ── 使い方 ──────────────────────────────────────────────────────────────────
- *   node scripts/verify-guards.mjs            # 全 ★ を自動判定（推奨）
- *   node scripts/verify-guards.mjs HEAD~1     # 基準を明示（全 ★ をこの1点で見る）
+ *   node scripts/verify-guards.mjs            # ★ ごとに基準を自動判定
+ *   node scripts/verify-guards.mjs HEAD~1     # 基準を明示
+ *   終了コード 0 = 全ての ★ が「守っている」と確定した場合のみ
  *
- *   終了コード 0 = 全ての ★ が基準で落ちた（＝全部ちゃんと守っている）
- *              1 = 守っていない ★ がある
- *
- * ── 注意 ────────────────────────────────────────────────────────────────────
- *   - 基準に存在しない機能を試すテストは、落ちるのではなく**エラーで死ぬ**。
- *     それも「落ちた」として数える（守っている証拠になる）。
- *   - 最初のコミットで入ったテストは親が無いので判定不能。★ を外すか、
- *     壊れていた側を再現する形に書き直すこと。
+ * ── 安全 ────────────────────────────────────────────────────────────────────
+ *   一時作業ツリーは **リポジトリの外**（OS の一時領域）に作る。
+ *   node_modules は接合（junction）で参照するが、**再帰削除がこれを辿ると実体が消える**。
+ *   実際に `git worktree remove --force` が辿って本物の node_modules を空にした。
+ *   後片付けは必ず「リンクを rmdir で外す → 外れたか確認 → worktree を消す」の順。
+ *   Ctrl+C でも外れるようにシグナルハンドラを張る。
  * ============================================================================
  */
 
 import { execFileSync, spawnSync } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 const ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
-/** 省略時は ★ ごとに「そのテストを追加したコミットの親」を自動で基準にする */
 const BASE = process.argv[2] ?? null;
 
 /** テストが入っているディレクトリ（基準ツリーへ上書きコピーする対象） */
 const TEST_DIRS = ['core/test', 'core/testutil'];
-/** ★ 付きテスト名を集める対象 */
 const TEST_GLOB_DIR = path.join(ROOT, 'core', 'test');
+const NM = 'node_modules';
 
 const git = (...args) =>
   execFileSync('git', args, { cwd: ROOT, encoding: 'utf8', stdio: ['ignore', 'pipe', 'ignore'] }).trim();
 
-/**
- * 親コミットが無い（最初のコミットで入った）テスト用の、もう一つの証明方法。
- *
- * テストの直前にこう書いておくと、指定したソースの一部を**消して**走らせ、
- * そのテストが落ちることを確認する（＝そのコードが無いと守れないことの証明）:
- *
- *   // @guards-removal core/src/import/generic.js :: throw new BitwardenImportError(
- *
- * 「::」の右は、そのファイル内で**一意に決まる文字列**。その文字を含む行を削って試す。
- */
-function collectRemovalGuards() {
-  const map = new Map(); // testName -> {file, needle}
-  for (const f of fs.readdirSync(TEST_GLOB_DIR).filter((n) => n.endsWith('.test.js'))) {
-    const src = fs.readFileSync(path.join(TEST_GLOB_DIR, f), 'utf8');
-    const re = /\/\/\s*@guards-removal\s+(\S+)\s*::\s*(.+?)\s*\r?\n(?:[^\n]*\r?\n){0,6}?\s*test\(\s*(['"])(★[^'"]*)\3/g;
-    for (const m of src.matchAll(re)) map.set(m[4], { file: m[1], needle: m[2] });
-  }
-  return map;
+// ---------------------------------------------------------------------------
+// 一時作業ツリー（リポジトリの外に作る）
+// ---------------------------------------------------------------------------
+
+const live = new Set(); // 後片付けが必要なディレクトリ
+
+function newTmpDir() {
+  const d = fs.mkdtempSync(path.join(os.tmpdir(), 'guardcheck-'));
+  fs.rmSync(d, { recursive: true, force: true }); // git worktree add は空でない場所を嫌う
+  return d;
 }
 
-/** 指定ファイルから needle を含む行を削って、そのテストが落ちるか見る */
-function runWithLineRemoved(file, needle) {
-  const tmp = path.join(ROOT, '.guardcheck');
-  // ★ 前回の残骸を消すときも、必ずリンクを外してから。
-  //   残骸に node_modules のジャンクションが残っていると、再帰削除が辿って
-  //   **本物の node_modules を空にする**（実際にやった）。
-  removeWorktree(tmp);
-  try {
-    git('worktree', 'add', '--detach', '--quiet', tmp, 'HEAD');
-    const target = path.join(tmp, file);
-    const before = fs.readFileSync(target, 'utf8');
-    const lines = before.split(/\r?\n/);
-    const kept = lines.filter((l) => !l.includes(needle));
-    if (kept.length === lines.length) return { error: `needle が見つかりません: ${needle}` };
-    fs.writeFileSync(target, kept.join('\n'), 'utf8');
-
-    for (const d of TEST_DIRS) {
-      const from = path.join(ROOT, d);
-      if (fs.existsSync(from)) copyDir(from, path.join(tmp, d));
-    }
-    linkNodeModules(tmp);
-    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
-      cwd: tmp,
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-    });
-    return { results: parseResults((run.stdout ?? '') + (run.stderr ?? '')) };
-  } finally {
-    removeWorktree(tmp);
-  }
-}
-
-function collectStarTests() {
-  const names = [];
-  for (const f of fs.readdirSync(TEST_GLOB_DIR).filter((n) => n.endsWith('.test.js'))) {
-    const src = fs.readFileSync(path.join(TEST_GLOB_DIR, f), 'utf8');
-    for (const m of src.matchAll(/^test\(\s*(['"])(★[^'"]*)\1/gm)) names.push(m[2]);
-  }
-  return names;
-}
-
-function copyDir(from, to) {
-  fs.rmSync(to, { recursive: true, force: true });
-  fs.cpSync(from, to, { recursive: true });
-}
-
-const NM = 'node_modules';
-
-/**
- * 一時ツリーから本物の node_modules を参照できるようにする。
- *
- * ★ 危険。ここで作るのはディレクトリ接合（junction）で、**再帰削除がこれを辿ると
- *   リンク先の実体まで消える**。実際に `git worktree remove --force` が辿って
- *   本物の node_modules を空にした（npm ci で復旧した）。
- *   後片付けでは必ず `unlinkJunction()` を先に呼び、リンク自体だけを外すこと。
- */
 function linkNodeModules(dir) {
   const nm = path.join(dir, NM);
   if (fs.existsSync(nm)) return;
@@ -141,158 +88,364 @@ function linkNodeModules(dir) {
   if (r.status !== 0) fs.symlinkSync(path.join(ROOT, NM), nm, 'junction');
 }
 
-/** リンクだけを外す（rmdir はリンク先を辿らない。fs.rmSync は辿るので使わない）。 */
+/** リンクだけを外す。外れたかを必ず確認して返す（fs.rmSync は辿るので使わない）。 */
 function unlinkJunction(dir) {
   const nm = path.join(dir, NM);
+  if (!fs.existsSync(nm)) return true;
   try {
-    if (!fs.existsSync(nm)) return;
-    // lstat で「リンクそのもの」を見る。実体ディレクトリなら触らない（安全側）。
-    const st = fs.lstatSync(nm);
-    if (st.isSymbolicLink() || st.isDirectory()) fs.rmdirSync(nm);
+    fs.rmdirSync(nm);
   } catch {
     spawnSync('cmd', ['/c', 'rmdir', nm], { encoding: 'utf8' });
   }
+  return !fs.existsSync(nm);
 }
 
-/** 一時ツリーを消す。必ずリンクを外してから消す。 */
 function removeWorktree(dir) {
-  unlinkJunction(dir);
+  if (!dir || !fs.existsSync(dir)) {
+    live.delete(dir);
+    return;
+  }
+  if (!unlinkJunction(dir)) {
+    // ★ 外せなかったら消しに行かない。辿られて実体が消えるくらいなら残す。
+    console.error(`\n⚠️ ${path.join(dir, NM)} の接合を外せませんでした。`);
+    console.error('   実体を巻き込む恐れがあるため、この一時ツリーは削除しません。手で確認してください。');
+    live.delete(dir);
+    return;
+  }
   try {
     git('worktree', 'remove', '--force', dir);
   } catch {
     fs.rmSync(dir, { recursive: true, force: true });
   }
+  // ★ ここまでで実体が消えていても、git の登録が残ることがある（実際に残った）。
+  //   残すと次回以降 `git worktree list` に幽霊が並び、add も失敗しうる。
+  if (fs.existsSync(dir)) fs.rmSync(dir, { recursive: true, force: true });
   try {
     git('worktree', 'prune');
   } catch {
     /* 消えていれば十分 */
   }
+  live.delete(dir);
 }
 
-/** node --test の TAP 出力から「テスト名 → 通ったか」を拾う */
-function parseResults(out) {
-  const res = new Map();
-  // 例:  "not ok 12 - ★ …" / "ok 12 - ★ …"
-  for (const m of out.matchAll(/^\s*(not ok|ok)\s+\d+\s*-\s*(.+?)\s*$/gm)) {
-    const name = m[2].replace(/\s*#.*$/, '').trim();
-    if (!name.startsWith('★')) continue;
-    // 同名が複数あっても「1回でも通った」を通ったとみなす（甘い方に倒す＝見逃さない）
-    res.set(name, (res.get(name) ?? false) || m[1] === 'ok');
+function cleanupAll() {
+  for (const d of [...live]) removeWorktree(d);
+}
+for (const sig of ['SIGINT', 'SIGTERM', 'SIGHUP']) {
+  process.on(sig, () => {
+    cleanupAll();
+    process.exit(130);
+  });
+}
+process.on('uncaughtException', (e) => {
+  cleanupAll();
+  throw e;
+});
+
+function copyDir(from, to) {
+  fs.rmSync(to, { recursive: true, force: true });
+  fs.cpSync(from, to, { recursive: true });
+}
+
+// ---------------------------------------------------------------------------
+// テストの収集と TAP の解釈
+// ---------------------------------------------------------------------------
+
+/** ★ 付きテストを {name, file} で集める */
+function collectStarTests() {
+  const out = [];
+  for (const f of fs.readdirSync(TEST_GLOB_DIR).filter((n) => n.endsWith('.test.js'))) {
+    const src = fs.readFileSync(path.join(TEST_GLOB_DIR, f), 'utf8');
+    for (const m of src.matchAll(/^test\(\s*(['"])(★[^'"]*)\1/gm)) out.push({ name: m[2], file: f });
   }
-  return res;
+  return out;
 }
 
 /**
- * そのテスト名を追加したコミットを探し、その親を返す（＝修正が入る直前）。
- * 見つからない（＝まだコミットしていない）場合は HEAD を返す。
+ * TAP を読む。
+ * ★ ディレクティブ（# TODO / # SKIP）は**捨てずに拾う**。
+ *   todo は「落ちた」ように見えるが本体が走っていないので、証拠にならない。
  */
-function baselineFor(testName) {
-  // -S は「その文字列の出現数が変わったコミット」を拾う。テスト名は一意なので十分。
-  let shas;
-  try {
-    shas = git('log', '--format=%H', '-S', testName, '--', 'core/test').split('\n').filter(Boolean);
-  } catch {
-    return { ref: 'HEAD', reason: '未コミット' };
+function parseResults(o) {
+  const tests = new Map(); // 名前 -> {ok, directive}
+  const deadFiles = new Set(); // 読み込みに失敗したテストファイル
+  for (const m of o.matchAll(/^\s*(not ok|ok)\s+\d+\s*-\s*(.+?)\s*$/gm)) {
+    const raw = m[2];
+    const directive = raw.match(/#\s*(TODO|SKIP)\b/i)?.[1]?.toUpperCase() ?? null;
+    const name = raw.replace(/\s*#\s*(TODO|SKIP)\b.*$/i, '').trim();
+    if (/\.test\.js$/.test(name.replace(/\\/g, '/'))) {
+      if (m[1] === 'not ok') deadFiles.add(path.basename(name.replace(/\\/g, '/')));
+      continue;
+    }
+    if (!name.startsWith('★')) continue;
+    const prev = tests.get(name);
+    tests.set(name, { ok: (prev?.ok ?? false) || m[1] === 'ok', directive: prev?.directive ?? directive });
   }
-  if (shas.length === 0) return { ref: 'HEAD', reason: '未コミット' };
-  const introduced = shas[shas.length - 1]; // 一番古い＝追加したコミット
-  try {
-    return { ref: git('rev-parse', `${introduced}^`), reason: `${introduced.slice(0, 7)} の親` };
-  } catch {
-    return { ref: null, reason: '最初のコミットで入った（親が無い）' };
-  }
+  return { tests, deadFiles };
 }
 
+function runTestsIn(dir) {
+  const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
+    cwd: dir,
+    encoding: 'utf8',
+    maxBuffer: 256 * 1024 * 1024,
+  });
+  const out = (run.stdout ?? '') + (run.stderr ?? '');
+  // ★ 走らなかった（起動失敗・バッファ溢れ等）を「全部落ちた」と誤読しない
+  const sane = run.status !== null && /^\s*(not ok|ok)\s+\d+/m.test(out);
+  return { ...parseResults(out), sane, raw: out };
+}
+
+/** 作業ツリーの現物を上書きしたい範囲（テスト＋ソース＋道具） */
+const SRC_DIRS = ['core/src', 'extension/src', 'scripts'];
+
+/**
+ * @param {string} ref 取り出すコミット
+ * @param {boolean} withCurrentSrc 現在の作業ツリーのソースも上書きするか
+ *   （@guards-removal は「いまのコード」からガード行を消したいので true）
+ */
+function prepareTree(ref, withCurrentSrc = false) {
+  const tmp = newTmpDir();
+  live.add(tmp);
+  git('worktree', 'add', '--detach', '--quiet', tmp, ref);
+  const dirs = withCurrentSrc ? [...TEST_DIRS, ...SRC_DIRS] : TEST_DIRS;
+  for (const d of dirs) {
+    const from = path.join(ROOT, d);
+    if (fs.existsSync(from)) copyDir(from, path.join(tmp, d));
+  }
+  linkNodeModules(tmp);
+  return tmp;
+}
+
+/** 基準ツリーで走らせる */
 function runAt(ref) {
-  const tmp = path.join(ROOT, '.guardcheck');
-  // ★ 前回の残骸を消すときも、必ずリンクを外してから。
-  //   残骸に node_modules のジャンクションが残っていると、再帰削除が辿って
-  //   **本物の node_modules を空にする**（実際にやった）。
-  removeWorktree(tmp);
+  const tmp = prepareTree(ref);
   try {
-    git('worktree', 'add', '--detach', '--quiet', tmp, ref);
-    for (const d of TEST_DIRS) {
-      const from = path.join(ROOT, d);
-      if (fs.existsSync(from)) copyDir(from, path.join(tmp, d));
-    }
-    linkNodeModules(tmp);
-    const run = spawnSync(process.execPath, ['--test', '--test-reporter=tap'], {
-      cwd: tmp,
-      encoding: 'utf8',
-      maxBuffer: 256 * 1024 * 1024,
-    });
-    return parseResults((run.stdout ?? '') + (run.stderr ?? ''));
+    return runTestsIn(tmp);
   } finally {
     removeWorktree(tmp);
   }
 }
+
+/**
+ * @guards-removal 用: 指定行を削って走らせる。
+ * ★ パスは必ず一時ツリー内に収まることを確認する（`../` で実ソースを壊せてしまう）。
+ * ★ 削除後に構文が壊れていないことを確認する（壊れたら証拠にならない）。
+ * ★ 2行以上消えたら失敗にする（意図より広く消している）。
+ */
+function runWithLineRemoved(file, needle) {
+  const tmp = prepareTree('HEAD', true); // ソースも「いまの作業ツリー」に合わせる
+  try {
+    const target = path.resolve(tmp, file);
+    if (!target.startsWith(path.resolve(tmp) + path.sep)) {
+      return { error: `@guards-removal のパスが作業ツリーの外を指しています: ${file}` };
+    }
+    if (!fs.existsSync(target)) return { error: `@guards-removal のファイルがありません: ${file}` };
+
+    const lines = fs.readFileSync(target, 'utf8').split(/\r?\n/);
+    const kept = lines.filter((l) => !l.includes(needle));
+    const removed = lines.length - kept.length;
+    if (removed === 0) return { error: `needle が見つかりません: ${needle}` };
+    if (removed > 1) return { error: `needle が ${removed} 行に一致します（1行に絞ってください）: ${needle}` };
+    fs.writeFileSync(target, kept.join('\n'), 'utf8');
+
+    const chk = spawnSync(process.execPath, ['--check', target], { encoding: 'utf8' });
+    if (chk.status !== 0) {
+      return {
+        error:
+          '削除するとファイルの構文が壊れます（' +
+          (chk.stderr.match(/SyntaxError[^\n]*/)?.[0] ?? 'parse error') +
+          '）。「意味を消した」証拠になりません',
+      };
+    }
+    return runTestsIn(tmp);
+  } finally {
+    removeWorktree(tmp);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 基準コミットの決定
+// ---------------------------------------------------------------------------
+
+/**
+ * そのテスト名を追加したコミットを探し、その親を返す。
+ * ★ -S は部分一致なので、**そのコミットが本当に `test('<名前>'` を足しているか**を確認する。
+ *   別テストの名前の一部だった場合、古すぎる基準を選んで「無関係な理由で落ちた」を
+ *   「守っている」と誤読する。
+ */
+function baselineFor(testName) {
+  let shas;
+  try {
+    shas = git('log', '--format=%H', '-S', testName, '--', 'core/test').split('\n').filter(Boolean);
+  } catch {
+    return { ref: null, reason: '履歴を辿れない' };
+  }
+  if (shas.length === 0) return { ref: null, reason: '未コミット（先にコミットすること）' };
+
+  // 一番古いものから見て、実際に宣言行を追加しているコミットを採る
+  for (let i = shas.length - 1; i >= 0; i--) {
+    let diff = '';
+    try {
+      diff = execFileSync('git', ['show', '--format=', '--unified=0', shas[i], '--', 'core/test'], {
+        cwd: ROOT,
+        encoding: 'utf8',
+        maxBuffer: 64 * 1024 * 1024,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      });
+    } catch {
+      continue;
+    }
+    const adds = diff.split(/\r?\n/).filter((l) => l.startsWith('+') && !l.startsWith('+++'));
+    const declares = adds.some((l) => /^\+\s*test\(\s*(['"])(.+?)\1/.exec(l)?.[2] === testName);
+    if (!declares) continue;
+    try {
+      return { ref: git('rev-parse', `${shas[i]}^`), reason: `${shas[i].slice(0, 7)} の親` };
+    } catch {
+      return { ref: null, reason: '最初のコミットで入った（親が無い）' };
+    }
+  }
+  return { ref: null, reason: '宣言を追加したコミットを特定できない' };
+}
+
+// ---------------------------------------------------------------------------
 
 const stars = collectStarTests();
 if (stars.length === 0) {
   console.error('★ 付きのテストが1件もありません。退行防止テストには ★ を付けてください。');
   process.exit(2);
 }
-console.log(`★ テスト: ${stars.length} 件\n`);
+/** ファイルごとの ★ 件数（「ファイルごと死んだ」を証拠にできるのは1件だけの時） */
+const starsPerFile = new Map();
+for (const s of stars) starsPerFile.set(s.file, (starsPerFile.get(s.file) ?? 0) + 1);
 
-// テストごとの基準を決めて、同じ基準のものはまとめて1回で走らせる
-const groups = new Map(); // ref -> {tests, reason}
-const unverifiable = [];
-for (const name of stars) {
-  const b = BASE ? { ref: git('rev-parse', BASE), reason: '指定' } : baselineFor(name);
-  if (!b.ref) {
-    unverifiable.push({ name, reason: b.reason });
-    continue;
-  }
-  if (!groups.has(b.ref)) groups.set(b.ref, { tests: [], reason: b.reason });
-  groups.get(b.ref).tests.push(name);
-}
+console.log(`★ テスト: ${stars.length} 件\n`);
 
 const guarding = [];
 const notGuarding = [];
-for (const [ref, g] of groups) {
-  const subject = git('log', '-1', '--format=%s', ref).slice(0, 48);
-  console.log(`基準 ${ref.slice(0, 7)} (${g.reason}) — ${g.tests.length} 件を確認中… [${subject}]`);
-  const results = runAt(ref);
-  for (const name of g.tests) {
-    // 実行されなかった＝ファイルごとエラーで死んだ＝守っている
-    if (!results.has(name) || results.get(name) === false) guarding.push(name);
-    else notGuarding.push({ name, ref: ref.slice(0, 7) });
+const unknown = [];
+
+// --- 0) まず現在のコードで全部通ることを確かめる（片側だけでは証拠にならない）------
+//   ★ ここは **作業ツリーそのもの**で走らせる。HEAD の worktree を使うと
+//     未コミットの修正が入っておらず、直したばかりのものを「通っていない」と誤報する
+//     （実際に誤報した）。開発者にとって「現在のコード」は手元の状態のこと。
+console.log('現在のコード（作業ツリー）で ★ が通ることを確認中…');
+{
+  const cur = runTestsIn(ROOT);
+  if (!cur.sane) {
+    console.error('現在のコードでテストを走らせられませんでした。先に npm test を通してください。');
+    process.exit(2);
   }
+  const bad = stars.filter((s) => {
+    const r = cur.tests.get(s.name);
+    return !r || !r.ok || r.directive;
+  });
+  if (bad.length) {
+    console.error('\n現在のコードで通っていない／本体が走っていない ★ があります:');
+    for (const b of bad) {
+      const r = cur.tests.get(b.name);
+      console.error(`  ${b.name}  （${!r ? 'TAP に出ない' : r.directive ? r.directive : '失敗'}）`);
+    }
+    console.error('\n退行防止テストは「修正前は落ちる」「今は通る」の両方が要ります。');
+    process.exit(1);
+  }
+  console.log('  すべて通過\n');
 }
 
-// 親コミットが無いものは「ガード行を消す」方式で証明する
-const removalGuards = collectRemovalGuards();
-const stillUnverifiable = [];
-for (const u of unverifiable) {
-  const spec = removalGuards.get(u.name);
-  if (!spec) {
-    stillUnverifiable.push(u);
+// --- 1) 基準ごとに走らせる --------------------------------------------------
+const groups = new Map();
+const needRemoval = [];
+for (const s of stars) {
+  const b = BASE ? { ref: git('rev-parse', BASE), reason: '指定' } : baselineFor(s.name);
+  if (!b.ref) {
+    needRemoval.push({ ...s, reason: b.reason });
     continue;
   }
-  console.log(`削除検証 ${spec.file} から「${spec.needle.slice(0, 40)}」を消して確認中…`);
-  const r = runWithLineRemoved(spec.file, spec.needle);
-  if (r.error) {
-    stillUnverifiable.push({ name: u.name, reason: r.error });
-  } else if (!r.results.has(u.name) || r.results.get(u.name) === false) {
-    guarding.push(u.name);
-  } else {
-    notGuarding.push({ name: u.name, ref: '削除しても通る' });
+  if (!groups.has(b.ref)) groups.set(b.ref, { tests: [], reason: b.reason });
+  groups.get(b.ref).tests.push(s);
+}
+
+/** 基準での結果1件を判定する */
+function judge(s, res) {
+  const r = res.tests.get(s.name);
+  if (r && r.directive) return { verdict: 'unknown', why: `${r.directive}（本体が走っていない）` };
+  if (r) return r.ok ? { verdict: 'no', why: '基準でも通る' } : { verdict: 'yes' };
+  // TAP に出なかった
+  if (res.deadFiles.has(s.file)) {
+    if (starsPerFile.get(s.file) === 1) return { verdict: 'yes', why: 'ファイルごと読み込み失敗（★はこの1件のみ）' };
+    return {
+      verdict: 'unknown',
+      why: `${s.file} がファイルごと読み込み失敗（★が ${starsPerFile.get(s.file)} 件あるのでどれが原因か不明）`,
+    };
+  }
+  return { verdict: 'unknown', why: 'TAP に出てこない' };
+}
+
+for (const [ref, g] of groups) {
+  const subject = git('log', '-1', '--format=%s', ref).slice(0, 46);
+  console.log(`基準 ${ref.slice(0, 7)} (${g.reason}) — ${g.tests.length} 件 [${subject}]`);
+  const res = runAt(ref);
+  if (!res.sane) {
+    for (const s of g.tests) unknown.push({ ...s, why: '基準でテストを実行できなかった' });
+    continue;
+  }
+  for (const s of g.tests) {
+    const j = judge(s, res);
+    if (j.verdict === 'yes') guarding.push({ ...s, why: j.why });
+    else if (j.verdict === 'no') notGuarding.push({ ...s, why: j.why, ref: ref.slice(0, 7) });
+    else unknown.push({ ...s, why: j.why });
   }
 }
 
+// --- 2) 親コミットが無いものは「ガード行を消す」方式で ------------------------
+function removalSpecFor(name) {
+  for (const f of fs.readdirSync(TEST_GLOB_DIR).filter((n) => n.endsWith('.test.js'))) {
+    const src = fs.readFileSync(path.join(TEST_GLOB_DIR, f), 'utf8');
+    const re = /\/\/\s*@guards-removal\s+(\S+)\s*::\s*(.+?)\s*\r?\n(?:[^\n]*\r?\n){0,6}?\s*test\(\s*(['"])(★[^'"]*)\3/g;
+    for (const m of src.matchAll(re)) if (m[4] === name) return { file: m[1], needle: m[2] };
+  }
+  return null;
+}
+
+for (const s of needRemoval) {
+  const spec = removalSpecFor(s.name);
+  if (!spec) {
+    unknown.push({ ...s, why: `${s.reason}。@guards-removal も書かれていない` });
+    continue;
+  }
+  console.log(`削除検証 ${spec.file} ← 「${spec.needle.slice(0, 44)}」`);
+  const res = runWithLineRemoved(spec.file, spec.needle);
+  if (res.error) {
+    unknown.push({ ...s, why: res.error });
+    continue;
+  }
+  if (!res.sane) {
+    unknown.push({ ...s, why: '削除後にテストを実行できなかった' });
+    continue;
+  }
+  const j = judge(s, res);
+  if (j.verdict === 'yes') guarding.push({ ...s, why: j.why ?? 'ガード行を消すと落ちる' });
+  else if (j.verdict === 'no') notGuarding.push({ ...s, why: 'ガード行を消しても通る', ref: '削除検証' });
+  else unknown.push({ ...s, why: j.why });
+}
+
+// ---------------------------------------------------------------------------
+
 console.log('');
-for (const n of guarding) console.log(`  守っている     ${n}`);
-for (const u of stillUnverifiable) console.log(`  ? 判定不能     ${u.name}   （${u.reason}）`);
-for (const n of notGuarding) console.log(`  ✗ 守っていない ${n.name}   （${n.ref} でも通る）`);
+for (const g of guarding) console.log(`  守っている     ${g.name}${g.why ? `   （${g.why}）` : ''}`);
+for (const u of unknown) console.log(`  ? 判定不能     ${u.name}   （${u.why}）`);
+for (const n of notGuarding) console.log(`  ✗ 守っていない ${n.name}   （${n.why}）`);
 
 console.log(
   `\n守っている ${guarding.length} / ${stars.length}` +
-    (stillUnverifiable.length ? `（判定不能 ${stillUnverifiable.length}）` : ''),
+    (unknown.length ? ` ／ 判定不能 ${unknown.length}` : '') +
+    (notGuarding.length ? ` ／ 守っていない ${notGuarding.length}` : ''),
 );
-if (notGuarding.length || stillUnverifiable.length) {
+if (notGuarding.length || unknown.length) {
   console.log(
-    '\n★ は「修正前なら落ちる」ことが証拠です。通ってしまった／判定できないものは、' +
-      '\n壊れていた側を再現する形に書き直すか、★ を外してください（正常系の確認に ★ は付けない）。',
+    '\n★ は「修正前なら落ちる」「今は通る」の両方が証拠です。' +
+      '\n判定不能を「たぶん大丈夫」で通さないこと（この道具が一度それをやって、13件を無検証で通した）。',
   );
 }
-process.exit(notGuarding.length ? 1 : 0);
+cleanupAll();
+process.exit(notGuarding.length || unknown.length ? 1 : 0);

@@ -21,6 +21,7 @@ import { readFile, writeFile, readdir, mkdir, access } from 'node:fs/promises';
 import { constants } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { parseExtensionKey, extensionIdFromKey } from './extension-key.mjs';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const outdir = path.join(root, 'extension', 'dist');
@@ -42,13 +43,16 @@ await mkdir(outdir, { recursive: true });
 
   const manifest = JSON.parse(await readFile(basePath, 'utf8'));
 
-  let key = null;
+  // ★ 「鍵ファイルがまだ無い」と「鍵ファイルが壊れている」を **同じ扱いにしない**。
+  //   判定は scripts/extension-key.mjs（テスト対象）にある。理由もそこに書いてある。
+  let text = null;
   try {
     await access(keyPath, constants.F_OK);
-    key = JSON.parse(await readFile(keyPath, 'utf8')).key;
+    text = await readFile(keyPath, 'utf8');
   } catch {
-    /* まだ固定していない */
+    text = null; // まだ固定していない（正常な状態）
   }
+  const key = parseExtensionKey(text);
 
   if (key) {
     // description の直後に置く（人が読んだ時に分かりやすい位置）
@@ -59,11 +63,7 @@ await mkdir(outdir, { recursive: true });
     }
     if (!ordered.key) ordered.key = key;
     await writeFile(outPath, JSON.stringify(ordered, null, 2) + '\n', 'utf8');
-    const der = Buffer.from(key, 'base64');
-    const h = createHash('sha256').update(der).digest();
-    let id = '';
-    for (let i = 0; i < 16; i++) id += String.fromCharCode(97 + (h[i] >> 4), 97 + (h[i] & 0x0f));
-    console.log(`extension id: ${id}`);
+    console.log(`extension id: ${extensionIdFromKey(key, createHash)}`);
   } else {
     await writeFile(outPath, JSON.stringify(manifest, null, 2) + '\n', 'utf8');
     console.warn(
