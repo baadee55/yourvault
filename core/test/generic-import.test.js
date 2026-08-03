@@ -115,6 +115,7 @@ test('意味の分からない列は捨てずに残す（移行で情報を失�
   assert.ok(warnings.some((w) => w.includes('SomethingWeird')));
 });
 
+// @guards-removal core/src/import/generic.js :: if (!map.password && !map.totp) {
 test('★ パスワード列が無い CSV は「0件成功」にせず明示的に失敗する', () => {
   // 取り込めたつもりで元ファイルを消される事故を防ぐ
   const raw = csv(['name,url,memo', 'A,https://a.com,hello']);
@@ -175,6 +176,7 @@ test('対応していない JSON は理由を示して拒否する', () => {
   );
 });
 
+// @guards-removal core/src/import/generic.js :: return !!bad && bad.some((w) => columnNorm.includes(w));
 test('★ password_hint をパスワードとして取り込まない（静かに壊れる事故）', () => {
   // 完全一致の password 列が無い CSV で、部分一致がヒントを拾ってしまう問題
   const headers = ['name', 'url', 'username', 'password_hint', 'password_strength'];

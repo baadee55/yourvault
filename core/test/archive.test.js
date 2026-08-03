@@ -133,7 +133,9 @@ test('別端末の追加: 復旧キーで一度開いて、その端末の封筒
   assert.equal(checkSlot(accountId, s, kekForPasskeySlot(f.prfA, f.dsA, s, accountId)), false);
 });
 
-test('★ 完全復旧: パスキーを全部失っても、ファイル＋紙だけで戻せる', () => {
+// ★ を付けない。これは「壊れていたものが直った」証拠ではなく、
+//   製品の中心的な正常系がいまも通ることの確認（scripts/verify-guards.mjs の説明を参照）。
+test('完全復旧: パスキーを全部失っても、ファイル＋紙だけで戻せる', () => {
   const f = bootstrap();
   // 手元にあるのは「バックアップファイル」と「印刷された復旧キー」だけ
   const archiveText = f.archive;
@@ -194,7 +196,8 @@ test('★ 完全復旧: パスキーを全部失っても、ファイル＋紙�
   assert.equal(checkSlot(accountId, r2, kekForRecoverySlot(f.acc.secrets.recoveryKey, r2, accountId)), false);
 });
 
-test('★ 古いバックアップは古い鍵で開き続ける（ローテーションは過去のコピーを守らない）', () => {
+// ★ を付けない。これは仕様（防げない範囲）を明文化するテストであって、退行防止ではない。
+test('古いバックアップは古い鍵で開き続ける（ローテーションは過去のコピーを守らない）', () => {
   const f = bootstrap();
   const a = parseArchive(f.archive);
   const accountId = fromB64url(a.accountId);

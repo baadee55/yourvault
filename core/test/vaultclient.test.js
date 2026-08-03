@@ -69,6 +69,7 @@ test('保存すると seq が1つ進む', async () => {
   assert.equal(st.vault.seq, 2);
 });
 
+// @guards-removal extension/src/vaultclient.js :: if (storedSeq !== base) throw new ConflictError(base, storedSeq);
 test('★ 別の画面が先に保存していたら、上書きせずに ConflictError を投げる', async () => {
   resetDevice();
   await seed([newItem({ name: 'orig', password: 'p' })]);

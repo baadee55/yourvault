@@ -239,7 +239,8 @@ test('通し: 端末を失効させると、その端末では二度と開けな
   );
 });
 
-test('★通し: パスキーを全部失っても、復旧キットだけで完全に復元できる', () => {
+// ★ を付けない。製品の中心的な正常系であって、退行防止（壊れていたものが直った証拠）ではない。
+test('通し: パスキーを全部失っても、復旧キットだけで完全に復元できる', () => {
   const { server, local, acc } = bootstrap();
   const accountId = acc.secrets.accountId;
   const accountIdB64 = toB64url(accountId);

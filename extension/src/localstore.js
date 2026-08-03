@@ -2,6 +2,7 @@
  * ============================================================================
  * localstore.js — サーバの代わり（ローカル保管）の【正典】
  * ============================================================================
+ * @canon ローカル保管・巻き戻し検出の基準線
  * サーバを持たないので、これまでサーバが持っていたもの
  *   （keyset ＝ 封筒の束 / vault ＝ 暗号化 blob と署名）
  * を端末のストレージに置く。
@@ -100,6 +101,15 @@ export async function hasAccount() {
  * keyset と vault を **同時に**書く。
  * 鍵のローテーションでは両方が同じ世代でなければ保管庫が開かなくなるので、
  * 別々に書ける API を用意しない。
+ *
+ * ── 破ってはいけない約束 ───────────────────────────────────────────────
+ * @invariant lastSeen（巻き戻し検出の基準線）を resetSeen 無しで後退させない
+ * @test ★ saveState は lastSeen を後退させない
+ *
+ * @invariant 基準線より下のレコードは、resetSeen が無ければ**保存自体を断る**
+ *   （保存すると openVault が毎回 RollbackError になり、二度と開けなくなるため。
+ *    実際に recoverFrom で resetSeen を渡し忘れてこの状態を作り込んだ）
+ * @test ★ 復旧は巻き戻し検出の基準線を張り直す
  */
 export async function saveState({ keyset, vault, markDirty = true, resetSeen = false }) {
   const entries = [[K_KEYSET, keyset]];
