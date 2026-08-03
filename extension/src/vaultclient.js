@@ -1,0 +1,680 @@
+/**
+ * ============================================================================
+ * vaultclient.js — 登録・解錠・復旧・保存の手順（サーバレス）
+ * ============================================================================
+ * 暗号そのものは core/ にあり、ここには一切書かない。
+ * ここに書くのは「どの順で呼ぶか」と「途中で失敗したら何を捨てるか」だけ。
+ *
+ * ── サーバが無いことで変わったこと ───────────────────────────────────────
+ *  消えたもの:
+ *    - サーバ側 WebAuthn 検証（検証する相手がいないので不要）
+ *    - セッション・stepup・レート制限・CAS・CSRF
+ *    - 「悪意あるサーバ」という脅威クラスそのもの
+ *  増えたもの:
+ *    - **バックアップの責任が全部こちらに来る**。
+ *      拡張のストレージが消えたら（削除・閲覧データ削除・プロファイル初期化）、
+ *      バックアップファイルが無ければ復旧キーがあっても保管庫は開かない。
+ *      → 保存のたびに dirty を立て、UI が常時警告する。
+ *
+ * ── ★ 2段階コミットの原則（変わらず重要）────────────────────────────────
+ *   パスキーを作った直後に保存してしまうと、PRF が取れなかった時に
+ *   「credential はあるが復号できない孤児」ができる。
+ *   必ず「PRF を取る → 封筒を作れた → その後で保存」の順にする。
+ * ============================================================================
+ */
+
+import {
+  createAccount,
+  addPasskeySlot,
+  newRecoverySlot,
+  rotateVrk,
+  openSlot,
+  checkSlot,
+  kekForPasskeySlot,
+  kekForRecoverySlot,
+  SLOT_PASSKEY,
+  SLOT_RECOVERY,
+} from '../../core/src/envelope.js';
+import {
+  sealVault,
+  openVault,
+  reencryptVault,
+  unwrapSignSeed,
+  signPublicKeyFromSeed,
+  newItem,
+  RollbackError,
+  SignatureError,
+} from '../../core/src/vault.js';
+import { decodeRecoveryKey, encodeRecoveryKey, recoveryKitText } from '../../core/src/recovery.js';
+import { buildArchive, parseArchive, archiveFilename, ArchiveError } from '../../core/src/archive.js';
+import { toB64url, fromB64url, clean, randomBytes } from '../../core/src/bytes.js';
+import { createPasskeyWithPrf, assertWithPrf, selfTest, rpId, PasskeyError } from './passkey.js';
+import { getDeviceSecret, getDeviceId } from './device.js';
+import * as store from './localstore.js';
+import * as session from './session.js';
+
+export { PasskeyError, RollbackError, SignatureError, ArchiveError, selfTest, rpId };
+export { newItem };
+
+const now = () => Math.floor(Date.now() / 1000);
+
+/** この端末に保管庫があるか（無ければ「新規作成」か「バックアップから復元」しかない） */
+export async function hasAccount() {
+  return await store.hasAccount();
+}
+
+// ---------------------------------------------------------------------------
+// 新規作成
+// ---------------------------------------------------------------------------
+
+/**
+ * @returns {Promise<{kitText: string, keyText: string, accountId: string, archive: string, filename: string}>}
+ *   復旧キーは **ここでしか表示できない**。
+ *   バックアップファイルも同時に返すので、UI は両方を保存させること。
+ */
+export async function register(label = 'vault', lang = 'ja') {
+  const accountIdBytes = randomBytes(32);
+  const accountId = toB64url(accountIdBytes);
+
+  // ① パスキーを作り、PRF を取る（取れなければここで例外＝何も保存されない）
+  const { credentialId, prf } = await createPasskeyWithPrf(accountIdBytes, label);
+
+  // ② 端末秘密を用意して封筒を作る
+  const deviceSecret = await getDeviceSecret();
+  const deviceId = await getDeviceId();
+  const created = createAccount({
+    accountId: accountIdBytes,
+    prfOutput: prf,
+    deviceSecret,
+    credId: credentialId,
+    deviceId,
+    deviceLabel: label,
+    now: now(),
+  });
+
+  // ③ 空の保管庫を1つ作る（seq=1）
+  const vault = sealVault({
+    accountId: created.secrets.accountId,
+    vrk: created.secrets.vrk,
+    signSeed: created.secrets.signSeed,
+    keyEpoch: created.keyset.keyEpoch,
+    seq: 1,
+    items: [],
+    meta: {},
+  });
+
+  // ④ ここで初めて保存する
+  await store.saveState({ keyset: created.keyset, vault });
+
+  await session.setUnlocked({
+    vrk: created.secrets.vrk,
+    accountId: created.secrets.accountId,
+    signSeed: created.secrets.signSeed,
+    keyset: created.keyset,
+    vaultRecord: vault,
+  });
+
+  const keyText = encodeRecoveryKey(created.secrets.recoveryKey);
+  const kitText = recoveryKitText({ accountLabel: label, accountId, createdAt: now(), keyText, lang });
+  const archive = buildArchive({ accountId, keyset: created.keyset, vault, createdAt: now() });
+  clean(prf, created.secrets.recoveryKey);
+  return { kitText, keyText, accountId, seq: vault.seq, archive, filename: archiveFilename(accountId, vault, Date.now()) };
+}
+
+// ---------------------------------------------------------------------------
+// 解錠
+// ---------------------------------------------------------------------------
+
+/**
+ * @returns {Promise<{items: Array, meta: Object, needsEnrollment: boolean}>}
+ *   needsEnrollment=true は「このパスキーは登録済みだが、この端末のスロットが無い」。
+ *   同期パスキーを別端末で使った時に必ず起きる正常な状態で、エラーではない。
+ */
+export async function unlock() {
+  const state = await store.loadState();
+  if (!state.keyset) throw new Error('この端末に保管庫がありません。新規作成するか、バックアップから復元してください。');
+
+  const keyset = state.keyset;
+  const accountId = fromB64url(keyset.accountId);
+  const passkeyIds = [...new Set(keyset.slots.filter((s) => s.type === SLOT_PASSKEY).map((s) => s.credId))];
+
+  const { credentialId, prf } = await assertWithPrf(passkeyIds);
+  const deviceSecret = await getDeviceSecret();
+
+  // ★ 開ける前に必ず check value を検証する。
+  //   iOS の PRF 破損や hybrid 経路で別値が返る既知問題があるため、
+  //   「合わない」を即エラーにせず「この端末の登録が要る」に分岐させる。
+  let vrk = null;
+  for (const slot of keyset.slots) {
+    if (slot.type !== SLOT_PASSKEY || slot.credId !== credentialId) continue;
+    const kek = kekForPasskeySlot(prf, deviceSecret, slot, accountId);
+    if (checkSlot(accountId, slot, kek)) {
+      vrk = openSlot(accountId, slot, kek);
+      clean(kek);
+      break;
+    }
+    clean(kek);
+  }
+
+  if (vrk === null) {
+    clean(prf);
+    return { items: [], meta: {}, needsEnrollment: true };
+  }
+
+  const { seed: signSeed, publicKey: signPub } = unwrapSignSeed(accountId, vrk, keyset);
+  const opened = state.vault
+    ? openVault({ accountId, vrk, signPublicKey: signPub, record: state.vault, lastSeen: state.lastSeen })
+    : { items: [], meta: {} };
+
+  await session.setUnlocked({ vrk, accountId, signSeed, keyset, vaultRecord: state.vault });
+  clean(prf);
+  return {
+    items: opened.items,
+    meta: opened.meta,
+    needsEnrollment: false,
+    seq: state.vault ? state.vault.seq : null,
+  };
+}
+
+/**
+ * 既に解錠済みのセッションから中身を開き直す（画面をリロードした時など）。
+ * パスキーのセレモニーは行わない。ロック済みなら例外。
+ */
+export async function unlockFromSession() {
+  const s = await session.getUnlocked();
+  if (!s) throw new Error('locked');
+  const state = await store.loadState();
+  if (!state.keyset) throw new Error('この端末に保管庫がありません');
+
+  const signPub = signPublicKeyFromSeed(s.signSeed);
+  const opened = state.vault
+    ? openVault({
+        accountId: s.accountId,
+        vrk: s.vrk,
+        signPublicKey: signPub,
+        record: state.vault,
+        lastSeen: state.lastSeen,
+      })
+    : { items: [], meta: {} };
+
+  // 別のタブや取り込みで状態が進んでいることがあるので、セッション側も合わせる
+  await session.setUnlocked({ ...s, keyset: state.keyset, vaultRecord: state.vault });
+  return { items: opened.items, meta: opened.meta, seq: state.vault ? state.vault.seq : null };
+}
+
+// ---------------------------------------------------------------------------
+// 保存
+// ---------------------------------------------------------------------------
+
+/** 別の画面が先に書き込んでいて、上書きすると相手の変更が消える時に投げる。 */
+export class ConflictError extends Error {
+  constructor(baseSeq, currentSeq) {
+    super(`vault changed since it was loaded (loaded seq ${baseSeq}, stored seq ${currentSeq})`);
+    this.name = 'ConflictError';
+    this.baseSeq = baseSeq;
+    this.currentSeq = currentSeq;
+  }
+}
+
+/**
+ * 保管庫を丸ごと置き換える（アイテム単位の差分を持たない＝件数を漏らさない）。
+ *
+ * ★ baseSeq を必ず渡すこと。
+ *   保管庫は「アイテム配列まるごと」を書き戻す方式なので、
+ *   画面が読み込んだ後に別の画面が保存していると、**その変更を黙って消す**。
+ *   サーバ版では seq の CAS がこれを止めていたが、サーバを消した時に
+ *   その防御ごと落としてしまっていた（保管庫のタブを2つ開くだけで再現する）。
+ *   ここで「読み込んだ時の seq」と「今保存されている seq」を突き合わせ、
+ *   食い違ったら **書かずに** 呼び出し側へ知らせる。
+ *
+ * @param {Array} items
+ * @param {Object} meta
+ * @param {number|null} baseSeq この items を読み込んだ時点の seq（新規作成直後は null）
+ */
+export async function save(items, meta = {}, baseSeq = undefined) {
+  const s = await session.getUnlocked();
+  if (!s) throw new Error('locked');
+
+  const state = await store.loadState();
+  const storedSeq = state.vault ? state.vault.seq : 0;
+
+  if (baseSeq === undefined) {
+    throw new Error('save: baseSeq is required (pass the seq the items were loaded from)');
+  }
+  const base = baseSeq ?? 0;
+  if (storedSeq !== base) throw new ConflictError(base, storedSeq);
+
+  const vault = sealVault({
+    accountId: s.accountId,
+    vrk: s.vrk,
+    signSeed: s.signSeed,
+    keyEpoch: s.keyset.keyEpoch,
+    seq: storedSeq + 1,
+    items,
+    meta,
+  });
+  await store.saveState({ keyset: s.keyset, vault });
+  await session.setUnlocked({ ...s, vaultRecord: vault });
+  return vault.seq;
+}
+
+// ---------------------------------------------------------------------------
+// バックアップ（＝サーバレスにおける本体）
+// ---------------------------------------------------------------------------
+
+/**
+ * いまの状態をバックアップファイルの中身として返す。
+ * 解錠していなくても作れる（中身は全部暗号化済みなので鍵が要らない）。
+ */
+export async function makeBackup() {
+  const state = await store.loadState();
+  if (!state.keyset) throw new Error('この端末に保管庫がありません');
+  const text = buildArchive({
+    accountId: state.keyset.accountId,
+    keyset: state.keyset,
+    vault: state.vault,
+    createdAt: now(),
+  });
+  return {
+    text,
+    filename: archiveFilename(state.keyset.accountId, state.vault, Date.now()),
+    seq: state.vault ? state.vault.seq : null,
+  };
+}
+
+/** バックアップを保存し終えたことを記録する（UI の警告を消す）。 */
+export async function noteBackupSaved(seq) {
+  await store.markBackedUp(seq, Date.now());
+}
+
+/** UI が「この端末が最後に見た版」を確認するため（古いファイルの確認ダイアログ用）。 */
+export async function lastSeenOf() {
+  return await store.getLastSeen();
+}
+
+export async function backupState() {
+  return await store.getBackupState();
+}
+
+/**
+ * バックアップファイルを取り込む。
+ *
+ * ★ 中身が本物かはここでは判定しない（暗号が判定する）。
+ *   ここで見るのは「取り込むと今より古くなるか」だけ。
+ *   古い場合は **黙って上書きしない**。呼び出し側が確認を取ること。
+ *
+ * @param {string} text ファイルの中身
+ * @param {boolean} force 古くても取り込む
+ * @returns {Promise<{applied: boolean, older: boolean, incoming: Object, current: Object|null}>}
+ */
+export async function importBackup(text, force = false) {
+  const inc = parseArchive(text);
+  const state = await store.loadState();
+
+  const curId = state.keyset ? state.keyset.accountId : null;
+  if (curId && curId !== inc.accountId) {
+    throw new ArchiveError(
+      'この端末の保管庫とは別のアカウントのバックアップです。' +
+        '取り込むと今の保管庫が置き換わります。先に今の保管庫をバックアップしてください。',
+      'other_account',
+    );
+  }
+
+  const incSeq = inc.vault ? inc.vault.seq : 0;
+  const incEpoch = inc.vault ? inc.vault.keyEpoch : 0;
+  const seen = state.lastSeen;
+  const older = !!seen && (incEpoch < seen.keyEpoch || (incEpoch === seen.keyEpoch && incSeq < seen.seq));
+
+  if (older && !force) {
+    return { applied: false, older: true, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
+  }
+
+  await store.saveState({ keyset: inc.keyset, vault: inc.vault, markDirty: false });
+  if (inc.vault) await store.noteSeen(inc.vault.seq, inc.vault.keyEpoch);
+  await session.lock(); // 取り込んだら必ずロックし直す（古い鍵を持ち越さない）
+  return { applied: true, older, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
+}
+
+// ---------------------------------------------------------------------------
+// パスキー／端末の追加
+// ---------------------------------------------------------------------------
+
+export async function addPasskey(label = 'passkey') {
+  const s = await session.getUnlocked();
+  if (!s) throw new Error('locked');
+
+  const exclude = [...new Set(s.keyset.slots.filter((x) => x.type === SLOT_PASSKEY).map((x) => x.credId))];
+  const { credentialId, prf } = await createPasskeyWithPrf(s.accountId, label, exclude);
+
+  const deviceSecret = await getDeviceSecret();
+  const deviceId = await getDeviceId();
+  const slot = addPasskeySlot({
+    vrk: s.vrk,
+    accountId: s.accountId,
+    keyEpoch: s.keyset.keyEpoch,
+    prfOutput: prf,
+    deviceSecret,
+    credId: credentialId,
+    deviceId,
+    deviceLabel: label,
+    now: now(),
+  });
+
+  const keyset = { ...s.keyset, slots: [...s.keyset.slots, slot] };
+  await store.saveState({ keyset, vault: s.vaultRecord ?? undefined });
+  await session.setUnlocked({ ...s, keyset });
+  clean(prf);
+  return { credentialId, slots: keyset.slots.length };
+}
+
+/**
+ * この端末を既存アカウントに登録する（別端末でバックアップを作り、ここへ持ってきた場合）。
+ * 復旧キーで一度だけ開いて、この端末のパスキー封筒を足す。
+ */
+export async function enrollThisDevice(recoveryKeyText, label = 'this device') {
+  const state = await store.loadState();
+  if (!state.keyset) throw new Error('先にバックアップファイルを取り込んでください');
+
+  const keyset = state.keyset;
+  const accountId = fromB64url(keyset.accountId);
+  const recoveryKey = decodeRecoveryKey(recoveryKeyText);
+
+  const rslot = keyset.slots.find((x) => x.type === SLOT_RECOVERY);
+  if (!rslot) throw new Error('このバックアップには復旧用の封筒がありません');
+  const kek = kekForRecoverySlot(recoveryKey, rslot, accountId);
+  if (!checkSlot(accountId, rslot, kek)) {
+    clean(kek, recoveryKey);
+    throw new Error('復旧キーが違います');
+  }
+  const vrk = openSlot(accountId, rslot, kek);
+  clean(kek);
+
+  const { seed: signSeed, publicKey: signPub } = unwrapSignSeed(accountId, vrk, keyset);
+
+  // パスキーを作って、この端末の封筒を足す
+  const exclude = [...new Set(keyset.slots.filter((x) => x.type === SLOT_PASSKEY).map((x) => x.credId))];
+  const { credentialId, prf } = await createPasskeyWithPrf(accountId, label, exclude);
+  const deviceSecret = await getDeviceSecret();
+  const deviceId = await getDeviceId();
+  const slot = addPasskeySlot({
+    vrk,
+    accountId,
+    keyEpoch: keyset.keyEpoch,
+    prfOutput: prf,
+    deviceSecret,
+    credId: credentialId,
+    deviceId,
+    deviceLabel: label,
+    now: now(),
+  });
+
+  // ★ 保存より先に中身を開く。
+  //   先に保存してしまうと、openVault が落ちた（巻き戻し・署名不一致）時に
+  //   「登録も解錠も済んでいるのに画面はエラー」という食い違った状態が残る。
+  const opened = state.vault
+    ? openVault({ accountId, vrk, signPublicKey: signPub, record: state.vault, lastSeen: state.lastSeen })
+    : { items: [], meta: {} };
+
+  const next = { ...keyset, slots: [...keyset.slots, slot] };
+  await store.saveState({ keyset: next, vault: state.vault ?? undefined });
+  await session.setUnlocked({ vrk, accountId, signSeed, keyset: next, vaultRecord: state.vault });
+
+  clean(prf, recoveryKey);
+  return { items: opened.items, meta: opened.meta, seq: state.vault ? state.vault.seq : null };
+}
+
+// ---------------------------------------------------------------------------
+// 失効・復旧キットの作り直し（どちらも VRK ローテーションを伴う）
+// ---------------------------------------------------------------------------
+
+export async function revokeSlot(predicate) {
+  const r = await rotateAndReplace({ keepSlot: (slot) => !predicate(slot) });
+  return { slots: r.slots, seq: r.seq };
+}
+
+/**
+ * 復旧キットを作り直す。
+ * ★ 必ず VRK ローテーションを伴わせる。
+ *   スロットのレコードを差し替えるだけでは、**古い紙が今の保管庫を開けたまま**になる
+ *   （古いバックアップファイルの中に、古い復旧封筒がそのまま残っているため）。
+ */
+export async function reissueRecoveryKit(label = 'vault', lang = 'ja') {
+  let fresh = null;
+  const r = await rotateAndReplace({
+    keepSlot: (slot) => slot.type !== SLOT_RECOVERY,
+    addSlots: ({ vrk, accountId, keyEpoch }) => {
+      fresh = newRecoverySlot({ vrk, accountId, keyEpoch, now: now() });
+      return [fresh.slot];
+    },
+  });
+  const keyText = encodeRecoveryKey(fresh.recoveryKey);
+  const kitText = recoveryKitText({
+    accountLabel: label,
+    accountId: r.accountIdB64,
+    createdAt: now(),
+    keyText,
+    lang,
+  });
+  clean(fresh.recoveryKey, fresh.recoveryAuth);
+  return { kitText, keyText, seq: r.seq };
+}
+
+/**
+ * VRK をローテーションし、keyset と再暗号化した保管庫を **同時に**保存する。
+ * localstore.saveState が1トランザクションで書くので、
+ * 「新しい鍵で古い暗号文」という状態は作れない。
+ */
+async function rotateAndReplace({ keepSlot, addSlots }) {
+  const s = await session.getUnlocked();
+  if (!s) throw new Error('locked');
+
+  const accountIdB64 = toB64url(s.accountId);
+  const signPub = signPublicKeyFromSeed(s.signSeed);
+  const lastSeen = await store.getLastSeen();
+
+  const rotated = rotateVrk({
+    vrk: s.vrk,
+    accountId: s.accountId,
+    keyset: s.keyset,
+    keepSlot,
+    addSlots: addSlots ?? undefined,
+  });
+
+  let vault = s.vaultRecord ?? null;
+  if (s.vaultRecord) {
+    vault = reencryptVault({
+      accountId: s.accountId,
+      oldVrk: s.vrk,
+      newVrk: rotated.vrk,
+      signSeed: s.signSeed,
+      oldKeyEpoch: s.keyset.keyEpoch,
+      newKeyEpoch: rotated.keyset.keyEpoch,
+      record: s.vaultRecord,
+      signPublicKey: signPub,
+      lastSeen,
+    });
+  }
+
+  await store.saveState({ keyset: rotated.keyset, vault: vault ?? undefined });
+  await session.setUnlocked({ ...s, vrk: rotated.vrk, keyset: rotated.keyset, vaultRecord: vault });
+  return { slots: rotated.keyset.slots.length, accountIdB64, seq: vault ? vault.seq : null };
+}
+
+// ---------------------------------------------------------------------------
+// 復旧（パスキーを全部失った状態）
+// ---------------------------------------------------------------------------
+
+/**
+ * この端末に保管庫が残っているか（＝バックアップファイル無しで復旧できるか）。
+ * UI はこれを見て「この端末のデータで復旧」を出す。
+ */
+export async function canRecoverLocally() {
+  const state = await store.loadState();
+  return !!(state.keyset && state.keyset.slots?.some((s) => s.type === SLOT_RECOVERY));
+}
+
+/**
+ * **この端末に残っているデータ**と復旧キーだけで復元する。
+ *
+ * ★ なぜ要るか
+ *   「パスキーを全部失った」だけで、拡張のストレージは無事、という状況は普通にある
+ *   （OS のパスキー一覧を整理してしまった等）。
+ *   その場合、この端末の keyset には復旧封筒がそのまま入っているので
+ *   **バックアップファイルは要らない**。
+ *   にもかかわらずファイルを要求すると、手元の（古いかもしれない）バックアップを
+ *   使わせることになり、最新の変更を捨てさせてしまう。
+ */
+export async function recoverLocal(recoveryKeyText, label = 'recovered', lang = 'ja') {
+  const state = await store.loadState();
+  if (!state.keyset) throw new Error('この端末に保管庫がありません');
+  return await recoverFrom({
+    accountIdB64: state.keyset.accountId,
+    keyset: state.keyset,
+    vault: state.vault,
+    recoveryKeyText,
+    label,
+    lang,
+    // 自分自身のデータなので巻き戻しではない
+    lastSeen: null,
+  });
+}
+
+/**
+ * バックアップファイル ＋ 復旧キー から復元する。
+ *
+ * ★ サーバレスでは **バックアップファイルが必須**（この端末のデータも失った場合）。
+ *   復旧キーは「封筒を開ける道具」であって「中身」ではないため、
+ *   キーだけでは何も戻せない。これはサーバ版との一番大きな違い。
+ *
+ * @param {string} archiveText バックアップファイルの中身
+ * @param {string} recoveryKeyText 紙に印刷された復旧キー
+ * @param {boolean} allowOlder この端末の記録より古いファイルでも進めるか
+ */
+export async function recover(archiveText, recoveryKeyText, label = 'recovered', lang = 'ja', allowOlder = false) {
+  const inc = parseArchive(archiveText);
+  return await recoverFrom({
+    accountIdB64: inc.accountId,
+    keyset: inc.keyset,
+    vault: inc.vault,
+    recoveryKeyText,
+    label,
+    lang,
+    lastSeen: allowOlder ? null : await store.getLastSeen(),
+  });
+}
+
+async function recoverFrom({ accountIdB64, keyset: srcKeyset, vault: srcVault, recoveryKeyText, label, lang, lastSeen }) {
+  const accountId = fromB64url(accountIdB64);
+  const recoveryKey = decodeRecoveryKey(recoveryKeyText);
+
+  // ① 復旧スロットを開いて VRK を取り出す
+  const rslot = srcKeyset.slots.find((x) => x.type === SLOT_RECOVERY);
+  if (!rslot) throw new ArchiveError('復旧用の封筒がありません');
+  const kek = kekForRecoverySlot(recoveryKey, rslot, accountId);
+  if (!checkSlot(accountId, rslot, kek)) {
+    clean(kek, recoveryKey);
+    throw new Error('復旧キーが違います（バックアップと紙の組み合わせが合っていない可能性もあります）');
+  }
+  const oldVrk = openSlot(accountId, rslot, kek);
+  clean(kek);
+  const { seed: signSeed, publicKey: signPub } = unwrapSignSeed(accountId, oldVrk, srcKeyset);
+
+  // ② 中身を取り出す（パスキーを作る前に。ここで落ちるなら何も壊さずに終わる）
+  let items = [];
+  let meta = {};
+  if (srcVault) {
+    const opened = openVault({
+      accountId,
+      vrk: oldVrk,
+      signPublicKey: signPub,
+      record: srcVault,
+      lastSeen,
+    });
+    items = opened.items;
+    meta = opened.meta;
+  }
+  const inc = { accountId: accountIdB64, keyset: srcKeyset, vault: srcVault };
+
+  // ③ 新しいパスキーを作る（PRF が取れなければ何も保存しない）
+  const { credentialId, prf } = await createPasskeyWithPrf(accountId, label);
+  const deviceSecret = await getDeviceSecret();
+  const deviceId = await getDeviceId();
+
+  // ④ 「古い鍵を全部落とす」と「新しい鍵を足す」を1回の rotateVrk にまとめる。
+  //   分けると途中で解錠経路が1個だけになり、不変条件に弾かれて復旧できなくなる。
+  let fresh = null;
+  const rotated = rotateVrk({
+    vrk: oldVrk,
+    accountId,
+    keyset: inc.keyset,
+    keepSlot: () => false, // 失ったパスキーも、いま使った古い復旧キットも落とす
+    addSlots: ({ vrk, keyEpoch }) => {
+      const passkeySlot = addPasskeySlot({
+        vrk,
+        accountId,
+        keyEpoch,
+        prfOutput: prf,
+        deviceSecret,
+        credId: credentialId,
+        deviceId,
+        deviceLabel: label,
+        now: now(),
+      });
+      fresh = newRecoverySlot({ vrk, accountId, keyEpoch, now: now() });
+      return [passkeySlot, fresh.slot];
+    },
+  });
+
+  // ⑤ 新しい VRK で保管庫を作り直す
+  const vault = sealVault({
+    accountId,
+    vrk: rotated.vrk,
+    signSeed,
+    keyEpoch: rotated.keyset.keyEpoch,
+    seq: (inc.vault ? inc.vault.seq : 0) + 1,
+    items,
+    meta,
+  });
+
+  await store.saveState({ keyset: rotated.keyset, vault });
+  await session.setUnlocked({
+    vrk: rotated.vrk,
+    accountId,
+    signSeed,
+    keyset: rotated.keyset,
+    vaultRecord: vault,
+  });
+
+  const keyText = encodeRecoveryKey(fresh.recoveryKey);
+  const kitText = recoveryKitText({
+    accountLabel: label,
+    accountId: inc.accountId,
+    createdAt: now(),
+    keyText,
+    lang,
+  });
+  const archive = buildArchive({ accountId: inc.accountId, keyset: rotated.keyset, vault, createdAt: now() });
+  clean(oldVrk, prf, recoveryKey, fresh.recoveryKey);
+  return {
+    items,
+    meta,
+    seq: vault.seq,
+    kitText,
+    keyText,
+    archive,
+    filename: archiveFilename(inc.accountId, vault, Date.now()),
+  };
+}
+
+// ---------------------------------------------------------------------------
+// この端末から消す
+// ---------------------------------------------------------------------------
+
+/**
+ * ★ バックアップファイルと復旧キーが無ければ二度と戻せない。
+ *   呼び出し側は明示的な確認を取ること。
+ */
+export async function wipeThisDevice() {
+  await session.lock();
+  await store.wipe();
+}

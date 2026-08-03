@@ -1,0 +1,628 @@
+/**
+ * vault.js — 保管庫の画面（タブで開く）
+ *
+ * ★ WebAuthn のセレモニーは必ずこの画面で行う。
+ *   ポップアップでは Chrome の認証ダイアログが見切れ、フォーカスを失うと
+ *   promise が永久に解決しない。Service Worker には navigator.credentials が無い。
+ *
+ * ★ サーバレス版の一番大事な UI 要素は「未バックアップ警告」。
+ *   拡張のストレージが消えたらバックアップファイルが唯一の命綱なので、
+ *   保存のたびに目立つ警告を出し続ける。
+ *
+ * ★ 画面に出る文字列はここに直書きしない。すべて i18n.js のカタログから引く。
+ */
+
+import * as vc from '../vaultclient.js';
+import { importAny, BitwardenImportError } from '../../../core/src/import/index.js';
+import { buildPlaintextExport, buildPlaintextCsv, parseArchive, ArchiveError } from '../../../core/src/archive.js';
+import { newItem } from '../../../core/src/vault.js';
+import * as session from '../session.js';
+import { t, applyDom, initLang, saveLang, getLang } from '../i18n.js';
+
+const $ = (id) => document.getElementById(id);
+let items = [];
+let meta = {};
+let editingId = null;
+let restoreArchiveText = null;
+let restoreMode = 'enroll';
+// この画面が読み込んだ保管庫の版。保存時に照合して、別画面の変更を踏み潰さない。
+let loadedSeq = null;
+
+// ---------------------------------------------------------------------------
+function show(id) {
+  for (const s of document.querySelectorAll('section')) s.classList.toggle('on', s.id === id);
+}
+
+function banner(html, cls = 'ok') {
+  $('banner').innerHTML = html ? `<div class="${cls}">${html}</div>` : '';
+}
+
+function esc(s) {
+  return String(s ?? '').replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+}
+
+/**
+ * 操作中はボタンを止める。dialog 内は対象外
+ * （復旧キット表示中に「保存」まで押せなくなると、キットを残せずに閉じる事故になる）。
+ */
+function busy(on, label) {
+  for (const b of document.querySelectorAll('section button')) b.disabled = on;
+  $('btn-lang').disabled = on;
+  if (on && label) banner(esc(label), 'warn');
+}
+
+async function guard(label, fn) {
+  try {
+    busy(true, label);
+    banner('');
+    await fn();
+  } catch (e) {
+    if (e instanceof vc.ConflictError) {
+      banner(t('errConflict', e.baseSeq, e.currentSeq), 'err');
+    } else if (e instanceof vc.RollbackError) {
+      banner(`${t('errRollback')}<br>${esc(e.message)}`, 'err');
+    } else if (e instanceof vc.SignatureError) {
+      banner(t('errSignature'), 'err');
+    } else if (e instanceof vc.PasskeyError || e instanceof ArchiveError || e instanceof BitwardenImportError) {
+      banner(esc(e.message), 'err');
+    } else if (e?.message === 'locked') {
+      banner(t('errLocked'), 'err');
+    } else {
+      banner(esc(e?.message ?? String(e)), 'err');
+    }
+  } finally {
+    busy(false);
+  }
+}
+
+function download(filename, text, mime = 'application/json') {
+  const blob = new Blob([text], { type: mime });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement('a');
+  a.href = url;
+  a.download = filename;
+  document.body.append(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+}
+
+/**
+ * ★ ロックしたら「画面から消す」まで含めてロックである。
+ *   自動ロック後に席を離れる、というまさに想定している状況で
+ *   タブに平文が残っていては意味がない。
+ */
+function wipeLocalState() {
+  items.length = 0;
+  items = [];
+  meta = {};
+  editingId = null;
+  restoreArchiveText = null;
+  for (const id of ['rows', 'slots', 'backup-warn', 'rec-info', 'selftest-out', 'imp-report']) {
+    const el = $(id);
+    if (el) el.innerHTML = '';
+  }
+  for (const id of ['filter', 'it-pass', 'it-user', 'it-notes', 'it-totp', 'rec-key', 'imp-pass']) {
+    const el = $(id);
+    if (el) el.value = '';
+  }
+  $('kit-text').textContent = '';
+  for (const d of document.querySelectorAll('dialog')) if (d.open) d.close();
+}
+
+chrome.storage.session.onChanged.addListener((changes) => {
+  if (!('unlocked' in changes)) return;
+  if (changes.unlocked.newValue === undefined) {
+    wipeLocalState();
+    show('s-locked');
+    banner(t('autoLocked'), 'warn');
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 言語
+// ---------------------------------------------------------------------------
+
+$('btn-lang').addEventListener('click', async () => {
+  await saveLang(getLang() === 'ja' ? 'en' : 'ja');
+  applyDom();
+  setRestoreMode(restoreMode);
+  render();
+  await renderSlots();
+  await renderBackupWarning();
+});
+
+// ---------------------------------------------------------------------------
+// バックアップ警告（サーバレス版の中核）
+// ---------------------------------------------------------------------------
+
+async function renderBackupWarning() {
+  const b = await vc.backupState();
+  const el = $('backup-warn');
+  if (!el) return;
+  if (b.dirty) {
+    el.innerHTML = `<div class="err">${t('backupDirty')}</div>`;
+  } else if (b.at) {
+    el.innerHTML = `<div class="ok">${esc(t('backupClean', new Date(b.at).toLocaleString(), b.seq ?? '-'))}</div>`;
+  } else {
+    el.innerHTML = '';
+  }
+}
+
+async function doBackup() {
+  const { text, filename, seq } = await vc.makeBackup();
+  download(filename, text);
+  await vc.noteBackupSaved(seq);
+  await renderBackupWarning();
+  return filename;
+}
+
+// ---------------------------------------------------------------------------
+// 一覧
+// ---------------------------------------------------------------------------
+
+function render() {
+  const q = $('filter').value.trim().toLowerCase();
+  const rows = $('rows');
+  rows.innerHTML = '';
+  const list = items
+    .filter((it) =>
+      !q ||
+      (it.name ?? '').toLowerCase().includes(q) ||
+      (it.username ?? '').toLowerCase().includes(q) ||
+      (it.origins ?? []).some((o) => o.toLowerCase().includes(q)),
+    )
+    .sort((a, b) => (a.name ?? '').localeCompare(b.name ?? '', getLang()));
+
+  $('count').textContent = t('items_n', items.length);
+  for (const it of list) {
+    const tr = document.createElement('tr');
+    tr.innerHTML =
+      `<td>${esc(it.name) || `<span class="muted">${esc(t('unnamed'))}</span>`}</td>` +
+      `<td>${esc(it.username)}</td>` +
+      `<td class="muted">${esc((it.origins ?? []).join(' / '))}</td>`;
+    const td = document.createElement('td');
+    const edit = document.createElement('button');
+    edit.textContent = t('edit');
+    edit.addEventListener('click', () => openItem(it.id));
+    td.append(edit);
+    tr.append(td);
+    rows.append(tr);
+  }
+}
+
+async function renderSlots() {
+  const s = await session.getUnlocked();
+  const tb = $('slots');
+  tb.innerHTML = '';
+  if (!s) return;
+  for (const slot of s.keyset.slots) {
+    const tr = document.createElement('tr');
+    const kind = slot.type === 'recovery' ? t('kindRecovery') : t('kindPasskey');
+    const when = slot.createdAt ? new Date(slot.createdAt * 1000).toLocaleDateString() : '';
+    tr.innerHTML = `<td>${esc(kind)}</td><td>${esc(slot.deviceLabel ?? '')}</td><td class="muted">${esc(when)}</td>`;
+    const td = document.createElement('td');
+    if (slot.type === 'passkey') {
+      const b = document.createElement('button');
+      b.className = 'danger';
+      b.textContent = t('revoke');
+      b.addEventListener('click', () =>
+        guard(t('rotating'), async () => {
+          const passkeys = s.keyset.slots.filter((x) => x.type === 'passkey');
+          if (passkeys.length <= 1) throw new Error(t('lastPasskey'));
+          if (!confirm(t('confirmRevoke'))) return;
+          const rv = await vc.revokeSlot((x) => x.type === 'passkey' && x.credId === slot.credId && x.deviceId === slot.deviceId);
+          if (rv.seq !== null) loadedSeq = rv.seq;
+          banner(t('revokedOk'));
+          await renderSlots();
+          await renderBackupWarning();
+        }),
+      );
+      td.append(b);
+    }
+    tr.append(td);
+    tb.append(tr);
+  }
+}
+
+// ---------------------------------------------------------------------------
+// 項目の編集
+// ---------------------------------------------------------------------------
+
+function openItem(id) {
+  editingId = id;
+  const it = id ? items.find((x) => x.id === id) : newItem({});
+  $('it-name').value = it.name ?? '';
+  $('it-type').value = it.type ?? 'login';
+  $('it-user').value = it.username ?? '';
+  $('it-pass').value = it.password ?? '';
+  $('it-origins').value = (it.origins ?? []).join('\n');
+  $('it-totp').value = it.totp ?? '';
+  $('it-notes').value = it.notes ?? '';
+  $('it-del').style.display = id ? '' : 'none';
+  $('dlg-item').showModal();
+}
+
+$('it-cancel').addEventListener('click', () => $('dlg-item').close());
+
+$('it-save').addEventListener('click', () =>
+  guard(t('saving'), async () => {
+    const origins = $('it-origins').value.split('\n').map((s) => s.trim()).filter(Boolean);
+    for (const o of origins) {
+      let u;
+      try { u = new URL(o); } catch { throw new Error(t('badOrigin', o)); }
+      if (u.origin !== o) throw new Error(t('badOriginForm', u.origin, o));
+    }
+    const ts = Math.floor(Date.now() / 1000);
+    const draft = {
+      type: $('it-type').value,
+      name: $('it-name').value,
+      username: $('it-user').value,
+      password: $('it-pass').value,
+      totp: $('it-totp').value,
+      notes: $('it-notes').value,
+      origins,
+    };
+    if (editingId) {
+      const i = items.findIndex((x) => x.id === editingId);
+      // ver を上げる＝AAD が変わる＝古い暗号文を差し戻せなくなる
+      items[i] = { ...items[i], ...draft, ver: (items[i].ver ?? 1) + 1, updatedAt: ts };
+    } else {
+      items.push(newItem({ ...draft, createdAt: ts, updatedAt: ts }));
+    }
+    loadedSeq = await vc.save(items, meta, loadedSeq);
+    $('dlg-item').close();
+    render();
+    await renderBackupWarning();
+    banner(t('savedOk'));
+  }),
+);
+
+$('it-del').addEventListener('click', () =>
+  guard(t('deleting'), async () => {
+    if (!confirm(t('confirmDeleteItem'))) return;
+    items = items.filter((x) => x.id !== editingId);
+    loadedSeq = await vc.save(items, meta, loadedSeq);
+    $('dlg-item').close();
+    render();
+    await renderBackupWarning();
+    banner(t('deletedOk'));
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// 復旧キットの表示（バックアップ保存とセット）
+// ---------------------------------------------------------------------------
+
+function showKit(kitText, archive) {
+  return new Promise((resolve) => {
+    $('kit-text').textContent = kitText;
+    $('kit-ack').checked = false;
+    $('kit-close').disabled = true;
+    $('dlg-kit').showModal();
+    $('kit-ack').onchange = () => { $('kit-close').disabled = !$('kit-ack').checked; };
+
+    let printWin = null;
+    $('kit-print').onclick = () => {
+      printWin = window.open('', '_blank', 'width=700,height=800');
+      if (!printWin) { alert(t('kitPopupBlocked')); return; }
+      printWin.document.write(`<pre style="font:13px/1.7 ui-monospace,monospace">${esc(kitText)}</pre>`);
+      printWin.document.close();
+      printWin.print();
+    };
+
+    $('kit-backup').onclick = async () => {
+      try {
+        if (archive) {
+          download(archive.filename, archive.text);
+          await vc.noteBackupSaved(archive.seq ?? null);
+        } else {
+          await doBackup();
+        }
+        $('kit-backup').textContent = t('kitSavedBackup');
+      } catch (e) {
+        alert(String(e?.message ?? e));
+      }
+    };
+
+    $('kit-close').onclick = () => {
+      // 「一度だけ表示」を本当に一度だけにする
+      $('kit-text').textContent = '';
+      kitText = '';
+      if (printWin && !printWin.closed) { try { printWin.close(); } catch { /* 手で閉じた場合 */ } }
+      $('dlg-kit').close();
+      resolve();
+    };
+  });
+}
+
+// ---------------------------------------------------------------------------
+// 主要な操作
+// ---------------------------------------------------------------------------
+
+$('btn-selftest').addEventListener('click', () =>
+  guard(t('selfTestRunning'), async () => {
+    const r = await vc.selfTest();
+    const detail = r.ok ? (r.prfOnCreate ? t('selfTestOne') : t('selfTestTwo')) : r.detail;
+    $('selftest-out').innerHTML = r.ok
+      ? `<div class="ok">${t('selfTestOk')}${esc(detail)}<br>` +
+        `<span class="muted">${esc(t('selfTestRpid', vc.rpId()))}</span></div>` +
+        `<div class="muted">${esc(t('selfTestCleanup'))}</div>`
+      : `<div class="err">${t('selfTestNg')}<br>${esc(detail)}</div>`;
+  }),
+);
+
+$('btn-unlock').addEventListener('click', () =>
+  guard(t('btnUnlock'), async () => {
+    const r = await vc.unlock();
+    if (r.needsEnrollment) {
+      banner(t('needsEnrollment'), 'warn');
+      return;
+    }
+    items = r.items;
+    meta = r.meta;
+    loadedSeq = r.seq;
+    show('s-open');
+    render();
+    await renderSlots();
+    await renderBackupWarning();
+  }),
+);
+
+$('btn-register').addEventListener('click', () => show('s-register'));
+$('reg-back').addEventListener('click', () => show('s-locked'));
+$('btn-restore').addEventListener('click', async () => {
+  show('s-recover');
+  await refreshRestoreOptions();
+});
+$('rec-back').addEventListener('click', () => show('s-locked'));
+
+$('rec-mode-local').addEventListener('click', () => setRestoreMode('local'));
+$('rec-mode-enroll').addEventListener('click', () => setRestoreMode('enroll'));
+$('rec-mode-full').addEventListener('click', () => setRestoreMode('full'));
+
+function setRestoreMode(m) {
+  restoreMode = m;
+  $('rec-mode-local').className = m === 'local' ? 'primary danger' : '';
+  $('rec-mode-enroll').className = m === 'enroll' ? 'primary' : '';
+  $('rec-mode-full').className = m === 'full' ? 'primary danger' : '';
+  // ローカル復旧はファイル不要なので、ファイル欄の必要性を見た目でも示す
+  $('rec-file').closest('section').querySelector('label').style.opacity = m === 'local' ? '.4' : '';
+}
+
+/**
+ * この端末に保管庫が残っていれば「ファイル不要の復旧」を出す。
+ * パスキーだけ失った場合にわざわざ古いバックアップを使わせると、
+ * 最近の変更を捨てさせることになるため。
+ */
+async function refreshRestoreOptions() {
+  const canLocal = await vc.canRecoverLocally();
+  $('rec-mode-local').style.display = canLocal ? '' : 'none';
+  $('local-note').style.display = canLocal ? '' : 'none';
+  if (!canLocal && restoreMode === 'local') setRestoreMode('enroll');
+}
+
+$('rec-file').addEventListener('change', async () => {
+  const f = $('rec-file').files?.[0];
+  $('rec-info').textContent = '';
+  restoreArchiveText = null;
+  if (!f) return;
+  if (f.size > 64 * 1024 * 1024) { $('rec-info').textContent = t('fileTooBig'); return; }
+  restoreArchiveText = await f.text();
+  try {
+    const a = parseArchive(restoreArchiveText);
+    const when = a.createdAt ? new Date(a.createdAt * 1000).toLocaleString() : '-';
+    $('rec-info').innerHTML =
+      `<div class="ok">${esc(
+        t('archiveRead', when, a.vault ? a.vault.seq : '-', a.vault ? a.vault.keyEpoch : '-', a.accountId.slice(0, 12)),
+      )}</div>`;
+  } catch (e) {
+    restoreArchiveText = null;
+    $('rec-info').innerHTML = `<div class="err">${esc(e.message)}</div>`;
+  }
+});
+
+$('reg-go').addEventListener('click', () =>
+  guard(t('creating'), async () => {
+    const r = await vc.register($('reg-label').value.trim() || 'vault', getLang());
+    await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
+    items = [];
+    meta = {};
+    loadedSeq = r.seq;
+    show('s-open');
+    render();
+    await renderSlots();
+    await renderBackupWarning();
+    banner(t('createdOk'));
+  }),
+);
+
+$('rec-go').addEventListener('click', () =>
+  guard(t('restoreWorking'), async () => {
+    const key = $('rec-key').value.trim();
+    if (!key) throw new Error(t('enterRecoveryKey'));
+
+    // ① この端末のデータで復旧（ファイル不要）
+    if (restoreMode === 'local') {
+      if (!confirm(t('localRecoverConfirm'))) return;
+      const r = await vc.recoverLocal(key, 'recovered', getLang());
+      await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
+      items = r.items;
+      meta = r.meta;
+      loadedSeq = r.seq;
+      show('s-open');
+      render();
+      await renderSlots();
+      await renderBackupWarning();
+      banner(t('recoveredOk'));
+      return;
+    }
+
+    if (!restoreArchiveText) throw new Error(t('pickBackupFirst'));
+
+    // ② この端末を追加する（保管庫はそのまま）
+    if (restoreMode === 'enroll') {
+      const res = await vc.importBackup(restoreArchiveText, false);
+      if (!res.applied) {
+        if (!confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
+        await vc.importBackup(restoreArchiveText, true);
+      }
+      const r = await vc.enrollThisDevice(key, $('reg-label').value.trim() || 'this device');
+      items = r.items;
+      meta = r.meta;
+      loadedSeq = r.seq;
+      show('s-open');
+      render();
+      await renderSlots();
+      await renderBackupWarning();
+      banner(t('enrolledOk'));
+      return;
+    }
+
+    // ③ 完全復旧（バックアップファイルから鍵を作り直す）
+    if (!confirm(t('fullRecoverConfirm'))) return;
+    let r;
+    try {
+      r = await vc.recover(restoreArchiveText, key, 'recovered', getLang());
+    } catch (e) {
+      // この端末の記録より古いファイルだった場合、確認を取ってから進む。
+      // ここで「巻き戻しです」と突き放すと、正当な復旧が詰んでしまう。
+      if (!(e instanceof vc.RollbackError)) throw e;
+      const seen = await vc.lastSeenOf();
+      const a = parseArchive(restoreArchiveText);
+      if (!confirm(t('olderRecoverConfirm', a.vault ? a.vault.seq : 0, seen ? seen.seq : 0))) return;
+      r = await vc.recover(restoreArchiveText, key, 'recovered', getLang(), true);
+    }
+    await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
+    items = r.items;
+    meta = r.meta;
+    loadedSeq = r.seq;
+    show('s-open');
+    render();
+    await renderSlots();
+    await renderBackupWarning();
+    banner(t('recoveredOk'));
+  }),
+);
+
+$('btn-lock').addEventListener('click', async () => {
+  await session.lock();
+  wipeLocalState();
+  show('s-locked');
+  banner(t('lockedOk'));
+});
+
+$('btn-backup').addEventListener('click', () =>
+  guard(t('backupCreating'), async () => {
+    const f = await doBackup();
+    banner(t('backupSaved', esc(f)));
+  }),
+);
+
+$('btn-new').addEventListener('click', () => openItem(null));
+$('filter').addEventListener('input', render);
+
+$('btn-addkey').addEventListener('click', () =>
+  guard(t('addKeyRunning'), async () => {
+    const label = prompt(t('addKeyPrompt'), 'passkey');
+    if (label === null) return;
+    const r = await vc.addPasskey(label || 'passkey');
+    banner(t('addedKey', r.slots));
+    await renderSlots();
+    await renderBackupWarning();
+  }),
+);
+
+$('btn-reissue').addEventListener('click', () =>
+  guard(t('reissuing'), async () => {
+    if (!confirm(t('confirmReissue'))) return;
+    const r = await vc.reissueRecoveryKit('vault', getLang());
+    if (r.seq !== null) loadedSeq = r.seq;
+    await showKit(r.kitText, null);
+    banner(t('reissuedOk'));
+    await renderSlots();
+    await renderBackupWarning();
+  }),
+);
+
+$('btn-plainexport').addEventListener('click', () =>
+  guard(t('exporting'), async () => {
+    if (!confirm(t('confirmPlainExport'))) return;
+    const ts = Math.floor(Date.now() / 1000);
+    const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
+    download(`yourvault-PLAINTEXT-${stamp}.json`, buildPlaintextExport(items, meta, ts));
+    download(`yourvault-PLAINTEXT-${stamp}.csv`, buildPlaintextCsv(items), 'text/csv');
+    banner(t('plainExported'), 'err');
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// 取り込み（Bitwarden / その他の CSV）
+// ---------------------------------------------------------------------------
+
+$('btn-import').addEventListener('click', () => {
+  $('imp-report').innerHTML = '';
+  $('imp-pass').value = '';
+  $('dlg-import').showModal();
+});
+$('imp-close').addEventListener('click', () => $('dlg-import').close());
+
+$('imp-go').addEventListener('click', () =>
+  guard(t('importing'), async () => {
+    const file = $('imp-file').files?.[0];
+    if (!file) throw new Error(t('pickFile'));
+    if (file.size > 64 * 1024 * 1024) throw new Error(t('fileTooBig'));
+    const raw = await file.text();
+
+    const ts = Math.floor(Date.now() / 1000);
+    const { items: imported, warnings, stats, source, encrypted } = importAny(raw, $('imp-pass').value, ts);
+
+    const key = (it) => `${it.name} ${it.username} ${(it.origins ?? []).join(',')}`;
+    const seen = new Set(items.map(key));
+    const fresh = imported.filter((it) => !seen.has(key(it)));
+
+    items = items.concat(fresh);
+    loadedSeq = await vc.save(items, meta, loadedSeq);
+    render();
+    await renderBackupWarning();
+
+    const byType = Object.entries(stats.byType).map(([k, v]) => `${k} ${v}`).join(' / ');
+    $('imp-report').innerHTML =
+      `<div class="ok">${esc(t('importResult', fresh.length, imported.length - fresh.length))}<br>` +
+      `<span class="muted">${esc(t('importDetected', source))}｜${esc(byType)}</span></div>` +
+      warnings.map((w) => `<div class="warn">${esc(w)}</div>`).join('') +
+      `<div class="warn">${t('importDeleteSource')}` +
+      (encrypted ? t('importDeleteSourceEnc') : t('importDeleteSourcePlain')) +
+      '</div>';
+  }),
+);
+
+// ---------------------------------------------------------------------------
+// 起動時
+// ---------------------------------------------------------------------------
+
+(async () => {
+  await initLang();
+  applyDom();
+  setRestoreMode('enroll');
+
+  const s = await session.getUnlocked();
+  if (s) {
+    try {
+      const r = await vc.unlockFromSession();
+      items = r.items;
+      meta = r.meta;
+      loadedSeq = r.seq;
+      show('s-open');
+      render();
+      await renderSlots();
+      await renderBackupWarning();
+      return;
+    } catch {
+      await session.lock();
+    }
+  }
+  show('s-locked');
+  await refreshRestoreOptions();
+  if (!(await vc.hasAccount())) banner(t('noVaultYet'), 'warn');
+})();

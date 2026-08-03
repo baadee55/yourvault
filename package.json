@@ -1,0 +1,21 @@
+{
+  "name": "laxdvault",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Post-quantum, passkey-only, end-to-end encrypted password vault",
+  "scripts": {
+    "test": "node --test \"core/test/*.test.js\"",
+    "test:php": "php server/test/webauthn_test.php && php server/test/store_test.php",
+    "build": "node scripts/build-extension.mjs"
+  },
+  "dependencies": {
+    "@noble/ciphers": "^2.2.0",
+    "@noble/curves": "^2.0.0",
+    "@noble/hashes": "^2.2.0",
+    "@noble/post-quantum": "^0.6.1"
+  },
+  "devDependencies": {
+    "esbuild": "^0.25.0"
+  }
+}

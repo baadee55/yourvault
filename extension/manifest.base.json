@@ -1,0 +1,25 @@
+{
+  "manifest_version": 3,
+  "name": "YOURVAULT",
+  "version": "0.3.0",
+  "description": "Post-quantum, passkey-only password vault (serverless)",
+  "minimum_chrome_version": "147",
+  "permissions": [
+    "storage",
+    "alarms",
+    "scripting",
+    "activeTab"
+  ],
+  "background": {
+    "service_worker": "dist/sw.js",
+    "type": "module"
+  },
+  "action": {
+    "default_popup": "ui/popup.html",
+    "default_title": "YOURVAULT"
+  },
+  "options_page": "ui/vault.html",
+  "icons": {
+    "128": "ui/icon128.png"
+  }
+}

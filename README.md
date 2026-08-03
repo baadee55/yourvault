@@ -1,0 +1,195 @@
+# YOURVAULT
+
+A passkey-only, post-quantum, end-to-end encrypted password vault.
+**No server. No domain. No account. No master password.**
+
+Chrome / Edge extension only. Everything runs locally.
+
+日本語は [README.ja.md](README.ja.md) を参照。
+
+---
+
+## ⚠️ Read this before you use it
+
+This is an **experimental project by one developer**. It has **not been audited by anyone**.
+
+- The cryptographic core has 135 tests, including the full recovery path.
+- The end-to-end recovery flow **has been verified once on real hardware** (one PC, one authenticator).
+- It has **not** been tested across multiple devices, multiple authenticator vendors, or over time.
+- No third party has reviewed the design or the code.
+
+**Do not make this the only place your passwords exist.** Keep your current password
+manager until you have personally completed the recovery drill below and are satisfied.
+
+The most common way people lose a password vault is not an attacker breaking in —
+it is **losing access to their own data**. This design deliberately has no server and
+no company that can help you, which removes an entire class of attacks and also
+removes any safety net. That trade is the whole point, and you should make it knowingly.
+
+---
+
+## Why it exists
+
+Most password managers protect your vault with a master password. That means a stolen
+vault file can be attacked offline, forever, at the attacker's leisure. Raising the KDF
+iteration count only buys time.
+
+YOURVAULT has no password to attack. The vault key comes from your passkey's
+[WebAuthn PRF extension](https://w3c.github.io/webauthn/#prf-extension) — a 32-byte
+HMAC-SHA-256 output that lives inside your authenticator's secure element.
+There is nothing to guess.
+
+## What "post-quantum" actually means here
+
+Vendors are loose with this word, so here is the precise scope:
+
+| Layer | Algorithm | Post-quantum? |
+|---|---|---|
+| Vault contents at rest | XChaCha20-Poly1305 (256-bit) | ✅ ~128-bit under Grover. No migration needed. |
+| Key derivation | HMAC-SHA-256 (in authenticator) → HKDF-SHA-512 | ✅ Symmetric only. |
+| Recovery kit | 256-bit CSPRNG key | ✅ Symmetric only. |
+| Vault key transport / rotation | **X-Wing (X25519 + ML-KEM-768)**, FIPS 203 | ✅ Hybrid. |
+| Vault manifest signing | **Ed25519 + ML-DSA-65**, FIPS 204 | ✅ Hybrid, both must verify. |
+| **Passkey signature (login)** | ES256 / RS256 / EdDSA | ❌ **Not post-quantum.** |
+
+That last row is not a choice we made — **no shipping authenticator supports ML-DSA
+passkeys today**. It is also not a confidentiality problem: a signature carries no
+secret, so "harvest now, decrypt later" does not apply. An adversary with a quantum
+computer could forge an assertion, but they still cannot derive the PRF output, so
+**the vault stays closed**.
+
+We will never claim "fully post-quantum". The vault contents are. The login signature
+is not, and neither is anyone else's.
+
+## Design highlights
+
+- **Nothing to brute force.** No master password anywhere in the system.
+- **One cipher suite, no legacy modes.** Downgrade attacks have nothing to target.
+- **Every ciphertext is bound to its position** via AEAD associated data
+  (account, item, version, key epoch), so cut-and-paste and field-swapping fail.
+- **The whole vault is one opaque blob padded to 64 KiB steps** — a backup file does
+  not reveal how many items you have, or which ones changed.
+- **Rollback detection.** Monotonic counters plus a hybrid signature; an older vault is
+  refused *before* any key touches it.
+- **Two factors, not one.** FIDO's Credential Exchange Format exports `hmac-secret`
+  seeds in the clear, so a PRF output is *not* hardware-bound. YOURVAULT mixes in a
+  device-local secret, so compromising your passkey provider is not enough.
+- **Revocation actually revokes.** Removing a passkey rotates the vault key and
+  re-encrypts everything — deleting a record alone would be theatre.
+- **Autofill is never automatic.** Selection happens in extension-owned UI, never in
+  page-rendered DOM, and only on exact origin match. This is a direct response to the
+  2025 DEF CON research where all 11 tested password managers were clickjackable.
+
+Full rationale, including the threat model and what it explicitly does **not** protect
+against, is in [DESIGN.md](DESIGN.md) (Japanese).
+
+## The trade-off you are accepting
+
+There is no server, so **your backup file is the vault**.
+
+> If you lose your backup file, your recovery key alone will not bring your data back.
+
+The recovery key opens the envelopes; the file *is* the envelopes and the contents.
+The UI warns you every time the backup goes stale. Keep the printed key and the backup
+file in **different places**, and keep the file in **at least two**.
+
+Backup files are fully encrypted — safe to put in Drive, Dropbox, S3, a USB stick, anywhere.
+
+---
+
+## Install
+
+Requires **Chrome or Edge 147+**. Node 20+ to build.
+
+```bash
+git clone https://github.com/baadee55/yourvault.git
+cd yourvault
+npm install
+node scripts/fix-extension-id.mjs   # generates your own extension key (offline, no Google account)
+npm run build
+npm test                            # 135 tests
+```
+
+Then `chrome://extensions` → enable Developer mode → **Load unpacked** → select the `extension/` folder.
+
+### Why you must run `fix-extension-id.mjs`
+
+The WebAuthn RP ID **is this extension's ID**. Without a fixed `key` in the manifest,
+Chrome derives the ID from the folder path — so **moving the folder would destroy every
+passkey**. The script generates an RSA keypair locally and pins the ID. No Chrome Web
+Store account is needed.
+
+The generated key is `.gitignore`d on purpose: if it were committed, every user would
+share one extension ID. **Copy both generated files to any other PC** where you want to
+open the same vault — the IDs must match.
+
+## First run
+
+1. Click **"Check if this device works"**. It creates a throwaway passkey and measures
+   whether PRF actually comes back. Do not skip this: Chrome's
+   `getClientCapabilities()` reports `extension:prf` as hardcoded `true`, so it tells
+   you nothing.
+2. **Create a new vault.** Print the recovery kit *and* save the backup file — the
+   dialog will not let you continue until you confirm both.
+3. **Do the recovery drill before entering anything real:**
+   add a dummy item → save a backup → delete every passkey from your OS →
+   *Restore from backup* → *Full recovery* → confirm the item comes back.
+
+## Import from other password managers
+
+- **Bitwarden password-protected JSON** — recommended. Nothing is ever written to disk
+  in cleartext.
+- Bitwarden plain JSON / CSV.
+- **CSV from anything else** — 1Password, LastPass, KeePass, Chrome, Edge, Firefox,
+  Dashlane, NordPass, Proton Pass, Apple Passwords, and unknown products too.
+  Columns are matched by meaning, not by a per-vendor parser, so it does not break when
+  a vendor changes their export.
+
+If a CSV has no password column, the import **fails loudly** instead of reporting
+"0 items imported" — you should never delete your export because of a silent no-op.
+
+## Export
+
+- **Backup** (`.lvault`) — fully encrypted, no extra password.
+  Adding a password would reintroduce the exact low-entropy, brute-forceable secret this
+  design removes, and it would become the weakest link. So we don't.
+- **Cleartext JSON / CSV** — for migrating *away*. Loud warnings, embedded in the file itself.
+
+## Known limitations
+
+- **Passkey signatures are not post-quantum** (see above). Confidentiality is.
+- **The device secret is not hardware-sealed.** It is protected by a non-extractable
+  `CryptoKey`, which resists reading the profile directory, but not arbitrary code
+  running in the same browser profile. A browser extension cannot do better.
+- **Sync is manual** — you carry the backup file.
+- **Argon2id takes ~4s in pure JS.** It only runs at creation and recovery. It is
+  defence-in-depth, not load-bearing (the recovery key is already 256 bits).
+- **iOS / Safari are out of scope.** Apple does not pass WebAuthn extension data to
+  external security keys, and third-party credential providers cannot serve PRF.
+
+## Project layout
+
+```
+core/            Crypto core — pure JS, no DOM, runs in Node and the browser
+  src/format.js    wire format, AAD construction, algorithm IDs
+  src/envelope.js  key hierarchy, unlock slots, rotation
+  src/vault.js     vault model, rollback detection
+  src/archive.js   backup / export format
+  src/import/      Bitwarden + generic CSV importers
+  test/            135 tests
+extension/       Chrome MV3 extension (the only client)
+scripts/         build + extension-ID pinning
+```
+
+## Contributing / reporting problems
+
+Issues and PRs welcome. If you find a **security** problem, please open an issue —
+this project has no users to endanger yet, and public discussion is more useful than
+a private disclosure process I cannot staff.
+
+**Independent review of the cryptographic design is the single most valuable thing
+anyone could contribute.** I wrote it, so I cannot audit it.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

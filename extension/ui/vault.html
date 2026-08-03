@@ -1,0 +1,209 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<title>YOURVAULT</title>
+<style>
+  :root { color-scheme: light dark; --line: rgba(128,128,128,.28); }
+  * { box-sizing: border-box; }
+  body { max-width: 860px; margin: 0 auto; padding: 24px 20px 80px;
+         font: 14px/1.7 system-ui, -apple-system, "Segoe UI", sans-serif; }
+  h1 { font-size: 16px; letter-spacing: .12em; margin: 0 0 4px; }
+  h2 { font-size: 14px; margin: 28px 0 10px; padding-bottom: 6px; border-bottom: 1px solid var(--line); }
+  .sub { opacity: .65; font-size: 12px; margin: 0 0 20px; }
+  .top { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; }
+  section { display: none; }
+  section.on { display: block; }
+  button { font: inherit; padding: 7px 14px; border-radius: 6px; cursor: pointer;
+           border: 1px solid var(--line); background: transparent; color: inherit; }
+  button.primary { background: #2d6cdf; color: #fff; border-color: #2d6cdf; }
+  button.danger { border-color: #c0392b; color: #c0392b; }
+  button.link { border: none; padding: 2px 6px; opacity: .7; font-size: 12px; }
+  button:disabled { opacity: .5; cursor: default; }
+  input, textarea, select { font: inherit; padding: 6px 8px; border-radius: 6px;
+           border: 1px solid var(--line); background: transparent; color: inherit; width: 100%; }
+  label { display: block; margin: 10px 0 2px; font-size: 12px; opacity: .8; }
+  .row { display: flex; gap: 8px; flex-wrap: wrap; align-items: center; }
+  .grid { display: grid; grid-template-columns: 1fr 1fr; gap: 0 14px; }
+  table { width: 100%; border-collapse: collapse; }
+  th, td { text-align: left; padding: 7px 6px; border-bottom: 1px solid var(--line); vertical-align: top; }
+  th { font-size: 11px; opacity: .6; font-weight: 600; }
+  pre { white-space: pre-wrap; word-break: break-all; background: rgba(128,128,128,.1);
+        padding: 14px; border-radius: 8px; font: 12px/1.7 ui-monospace, monospace; }
+  .warn { border-left: 3px solid #e67e22; padding: 10px 12px; background: rgba(230,126,34,.08);
+          border-radius: 0 6px 6px 0; margin: 12px 0; font-size: 13px; }
+  .err { border-left: 3px solid #c0392b; padding: 10px 12px; background: rgba(192,57,43,.08);
+         border-radius: 0 6px 6px 0; margin: 12px 0; font-size: 13px; }
+  .ok { border-left: 3px solid #27ae60; padding: 10px 12px; background: rgba(39,174,96,.08);
+        border-radius: 0 6px 6px 0; margin: 12px 0; font-size: 13px; }
+  .muted { opacity: .6; font-size: 12px; }
+  dialog { border: 1px solid var(--line); border-radius: 10px; padding: 20px; max-width: 620px; width: 92%;
+           color-scheme: light dark; background: Canvas; color: CanvasText; }
+  dialog::backdrop { background: rgba(0,0,0,.5); }
+</style>
+</head>
+<body>
+  <div class="top">
+    <div>
+      <h1 data-i18n="appName">YOURVAULT</h1>
+      <p class="sub" data-i18n="tagline"></p>
+    </div>
+    <button class="link" id="btn-lang" data-i18n="langLabel"></button>
+  </div>
+  <div id="banner"></div>
+
+  <!-- ===== 未解錠 ===== -->
+  <section id="s-locked" class="on">
+    <div class="row">
+      <button class="primary" id="btn-unlock" data-i18n="btnUnlock"></button>
+      <button id="btn-register" data-i18n="btnCreate"></button>
+      <button id="btn-restore" data-i18n="btnRestore"></button>
+      <button id="btn-selftest" data-i18n="btnSelfTest"></button>
+    </div>
+    <div class="warn" data-i18n-html="lockedNote"></div>
+    <div id="selftest-out"></div>
+  </section>
+
+  <!-- ===== 新規作成 ===== -->
+  <section id="s-register">
+    <h2 data-i18n="createTitle"></h2>
+    <label data-i18n="deviceNameLabel"></label>
+    <input id="reg-label" value="Main PC" maxlength="40">
+    <div class="warn" data-i18n-html="createWarn"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="reg-go" data-i18n="createGo"></button>
+      <button id="reg-back" data-i18n="back"></button>
+    </div>
+  </section>
+
+  <!-- ===== 復元 ===== -->
+  <section id="s-recover">
+    <h2 data-i18n="restoreTitle"></h2>
+    <p class="muted" data-i18n="restoreLead"></p>
+    <label data-i18n="backupFileLabel"></label>
+    <input type="file" id="rec-file" accept=".lvault,application/json">
+    <div id="rec-info" class="muted"></div>
+
+    <h2 style="font-size:13px" data-i18n="restoreModeTitle"></h2>
+    <div class="row">
+      <button id="rec-mode-local" data-i18n="modeLocal" style="display:none"></button>
+      <button id="rec-mode-enroll" class="primary" data-i18n="modeEnroll"></button>
+      <button id="rec-mode-full" data-i18n="modeFull"></button>
+    </div>
+    <p class="muted" data-i18n-html="restoreModeNote"></p>
+    <p class="muted" id="local-note" data-i18n-html="localRecoverNote" style="display:none"></p>
+
+    <label data-i18n="recoveryKeyLabel"></label>
+    <textarea id="rec-key" rows="3" placeholder="LV1-XXXXX-XXXXX-…" spellcheck="false"></textarea>
+    <p class="muted" data-i18n="recoveryKeyHint"></p>
+
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="rec-go" data-i18n="restoreGo"></button>
+      <button id="rec-back" data-i18n="back"></button>
+    </div>
+  </section>
+
+  <!-- ===== 解錠済み ===== -->
+  <section id="s-open">
+    <div id="backup-warn"></div>
+
+    <h2><span data-i18n="vaultTitle"></span> <span class="muted" id="count"></span></h2>
+    <div class="row">
+      <button class="primary" id="btn-new" data-i18n="btnAdd"></button>
+      <button id="btn-backup" data-i18n="btnBackup"></button>
+      <button id="btn-import" data-i18n="btnImport"></button>
+      <button id="btn-lock" data-i18n="btnLock"></button>
+      <input id="filter" data-i18n-ph="filter" style="flex:1; min-width:160px">
+    </div>
+    <table id="tbl">
+      <thead><tr>
+        <th data-i18n="colName"></th>
+        <th data-i18n="colUser"></th>
+        <th data-i18n="colOrigins"></th>
+        <th style="width:120px"></th>
+      </tr></thead>
+      <tbody id="rows"></tbody>
+    </table>
+
+    <h2 data-i18n="keysTitle"></h2>
+    <div class="row">
+      <button id="btn-addkey" data-i18n="btnAddKey"></button>
+      <button id="btn-reissue" data-i18n="btnReissue"></button>
+      <button id="btn-plainexport" data-i18n="btnPlainExport"></button>
+    </div>
+    <table style="margin-top:10px">
+      <thead><tr>
+        <th data-i18n="colKind"></th>
+        <th data-i18n="colDevice"></th>
+        <th data-i18n="colCreated"></th>
+        <th style="width:100px"></th>
+      </tr></thead>
+      <tbody id="slots"></tbody>
+    </table>
+    <p class="muted" data-i18n="revokeNote"></p>
+  </section>
+
+  <!-- ===== ダイアログ ===== -->
+  <dialog id="dlg-item">
+    <h2 style="margin-top:0" data-i18n="itemTitle"></h2>
+    <div class="grid">
+      <div><label data-i18n="fName"></label><input id="it-name"></div>
+      <div><label data-i18n="fType"></label>
+        <select id="it-type">
+          <option value="login" data-i18n="tLogin"></option>
+          <option value="note" data-i18n="tNote"></option>
+          <option value="card" data-i18n="tCard"></option>
+          <option value="identity" data-i18n="tIdentity"></option>
+          <option value="sshKey" data-i18n="tSsh"></option>
+          <option value="other" data-i18n="tOther"></option>
+        </select>
+      </div>
+      <div><label data-i18n="fUser"></label><input id="it-user" spellcheck="false"></div>
+      <div><label data-i18n="fPass"></label><input id="it-pass" type="password" spellcheck="false"></div>
+    </div>
+    <label data-i18n="fOrigins"></label>
+    <textarea id="it-origins" rows="3" spellcheck="false" placeholder="https://example.com"></textarea>
+    <p class="muted" data-i18n="fOriginsHint"></p>
+    <label data-i18n="fTotp"></label><input id="it-totp" spellcheck="false">
+    <label data-i18n="fNotes"></label><textarea id="it-notes" rows="4"></textarea>
+    <div class="row" style="margin-top:14px">
+      <button class="primary" id="it-save" data-i18n="save"></button>
+      <button id="it-cancel" data-i18n="cancel"></button>
+      <button class="danger" id="it-del" style="margin-left:auto" data-i18n="delete"></button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-kit">
+    <h2 style="margin-top:0" data-i18n="kitTitle"></h2>
+    <div class="err" data-i18n-html="kitWarn"></div>
+    <pre id="kit-text"></pre>
+    <div class="warn" data-i18n-html="kitBackupNote"></div>
+    <div class="row">
+      <button class="primary" id="kit-backup" data-i18n="kitSaveBackup"></button>
+      <button id="kit-print" data-i18n="kitPrint"></button>
+    </div>
+    <div class="row" style="margin-top:10px">
+      <label style="display:flex;align-items:center;gap:6px;margin:0">
+        <input type="checkbox" id="kit-ack" style="width:auto"> <span data-i18n="kitAck"></span>
+      </label>
+      <button id="kit-close" disabled style="margin-left:auto" data-i18n="close"></button>
+    </div>
+  </dialog>
+
+  <dialog id="dlg-import">
+    <h2 style="margin-top:0" data-i18n="importTitle"></h2>
+    <p class="muted" data-i18n-html="importLead"></p>
+    <label data-i18n="importFile"></label>
+    <input type="file" id="imp-file" accept=".json,.csv,application/json,text/csv">
+    <label data-i18n="importPass"></label>
+    <input type="password" id="imp-pass" spellcheck="false">
+    <div id="imp-report"></div>
+    <div class="row" style="margin-top:12px">
+      <button class="primary" id="imp-go" data-i18n="importGo"></button>
+      <button id="imp-close" data-i18n="close"></button>
+    </div>
+  </dialog>
+
+  <script type="module" src="../dist/vault.js"></script>
+</body>
+</html>

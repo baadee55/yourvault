@@ -1,0 +1,32 @@
+# --- 絶対にコミットしないもの ------------------------------------------------
+
+# 拡張IDを決める鍵。公開すると利用者全員が同じ拡張IDになる。
+# 各自 `node scripts/fix-extension-id.mjs` で自分の鍵を作ること。
+crx-private-key.pem
+extension/.extension-key.json
+
+# 保管庫のバックアップ・平文書き出し（万一ここに置かれても出さない）
+*.lvault
+*PLAINTEXT*
+
+.env
+.env.*
+
+# --- 生成物 -------------------------------------------------------------------
+
+node_modules/
+extension/dist/
+extension/BUILD-HASHES.txt
+# manifest.base.json + .extension-key.json から build が生成する
+extension/manifest.json
+
+# --- 作業メモ（自動ロードされない・公開しない）--------------------------------
+WORKLOG.md
+WORKLOG.archive.md
+
+# --- OS / エディタ ------------------------------------------------------------
+.DS_Store
+Thumbs.db
+*.swp
+.vscode/
+.idea/
