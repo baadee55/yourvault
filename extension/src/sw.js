@@ -66,7 +66,12 @@ async function decryptItems() {
  *   研究者自身の結論は「単純な防御は存在しない。安全なのは本物のポップアップだけ」。
  *   → 選択は拡張のポップアップ（＝ページの管轄外）で行い、ここでは値を入れるだけにする。
  */
-function injectCredentials(username, password) {
+function injectCredentials(expectedOrigin, username, password) {
+  // ★ ページ側で自分のオリジンを確かめる。
+  //   呼び出し側の tab.url 判定と、この関数が実際に走る瞬間の間にページは遷移しうる。
+  //   ここで確認すれば、遷移先が別サイトだった場合に何も入力せずに終われる。
+  if (location.origin !== expectedOrigin) return 0;
+
   const setValue = (el, value) => {
     if (!el) return false;
     const proto = el instanceof HTMLTextAreaElement ? HTMLTextAreaElement.prototype : HTMLInputElement.prototype;
@@ -79,22 +84,46 @@ function injectCredentials(username, password) {
     return true;
   };
 
+  // ★ 「見えている」を CSS の display/visibility だけで判断しない。
+  //   opacity:0 / transform:scale(0) / clip-path / 画面外へ飛ばした 1px の欄は
+  //   どれもこの3条件を通ってしまう。隠し欄に入力させるのは典型的な収集手口。
   const visible = (el) => {
     const r = el.getBoundingClientRect();
+    if (r.width < 8 || r.height < 8) return false;
     const st = getComputedStyle(el);
-    return r.width > 0 && r.height > 0 && st.visibility !== 'hidden' && st.display !== 'none';
+    if (st.visibility === 'hidden' || st.display === 'none') return false;
+    if (Number(st.opacity) < 0.1) return false;
+    if (st.clipPath && st.clipPath !== 'none') return false;
+    // 画面の外に追いやられているもの（スクロール範囲も考慮して大きめに見る）
+    if (r.bottom < 0 || r.right < 0) return false;
+    if (r.left > (document.documentElement.scrollWidth || innerWidth)) return false;
+    return true;
   };
 
   const pw = [...document.querySelectorAll('input[type="password"]')].filter(visible)[0] ?? null;
   let user = null;
 
   if (pw) {
-    const form = pw.form ?? document;
-    const cands = [...form.querySelectorAll('input')].filter(
-      (el) => visible(el) && ['text', 'email', 'tel', ''].includes(el.type),
-    );
-    // パスワード欄より前にあるもののうち、一番近いもの
-    user = cands.filter((el) => el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING).pop() ?? cands[0] ?? null;
+    // ★ パスワード欄が <form> の外にある場合、以前は document 全体から候補を拾っていた。
+    //   その結果、ヘッダーの検索窓にユーザー名を書き込みうる——下の else 節で
+    //   わざわざ防いでいる事故と同じもの。form が無い時は同じ厳しさを適用する。
+    if (pw.form) {
+      const cands = [...pw.form.querySelectorAll('input')].filter(
+        (el) => visible(el) && ['text', 'email', 'tel'].includes(el.type),
+      );
+      // パスワード欄より前にあるもののうち、一番近いもの
+      user =
+        cands.filter((el) => el.compareDocumentPosition(pw) & Node.DOCUMENT_POSITION_FOLLOWING).pop() ??
+        cands[0] ??
+        null;
+    } else {
+      user =
+        [...document.querySelectorAll('input')].filter((el) => {
+          if (!visible(el) || !['text', 'email', 'tel'].includes(el.type)) return false;
+          const ac = (el.autocomplete || '').toLowerCase();
+          return ac === 'username' || ac === 'email';
+        })[0] ?? null;
+    }
   } else {
     // ★ パスワード欄が無いページで「最初のテキスト入力欄」に打ち込まない。
     //   検索窓・コメント欄・チャット入力にユーザー名を書き込む事故になる。
@@ -192,7 +221,12 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
           // ★ allFrames: false。cross-origin iframe には絶対に入れない。
           target: { tabId: tab.id, allFrames: false },
           func: injectCredentials,
-          args: [item.username ?? '', item.password ?? ''],
+          // ★ 期待するオリジンをページ側にも渡して、注入された関数が **自分で**確かめる。
+          //   ここでの tab.url 判定と実際の注入の間にページが遷移しうる（TOCTOU）。
+          //   いまは activeTab の権限が遷移で失効することに助けられているだけで、
+          //   コードはそれを一度も確認していない。将来 host_permissions を足した瞬間、
+          //   この検査は黙って無意味になる（監査で検出）。
+          args: [origin, item.username ?? '', item.password ?? ''],
         });
         await session.touch();
         sendResponse({ ok: true, filled: res?.[0]?.result ?? 0 });

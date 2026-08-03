@@ -239,11 +239,31 @@ test('自動ロックの期限は読み出すたびに判定される（アラ�
   assert.notEqual(await session.getUnlocked(), null);
 
   // 保存されている解錠時刻を大きく巻き戻す
-  const raw = (await chrome.storage.session.get('unlocked')).unlocked;
-  raw.at = Date.now() - 1000 * 60 * 60 * 24;
-  await chrome.storage.session.set({ unlocked: raw });
+  // （時刻は鍵素材とは別キー unlockedAt に置いてある。理由は session.js の touch() 参照）
+  await chrome.storage.session.set({ unlockedAt: Date.now() - 1000 * 60 * 60 * 24 });
 
   assert.equal(await session.getUnlocked(), null, '期限切れなのに解錠状態が返っている');
+});
+
+test('★ touch() は時刻だけを書き、鍵素材を古い値で上書きしない', async () => {
+  // 拡張のページと Service Worker は別プロセスで、どちらも毎操作 touch() を呼ぶ。
+  // 以前は「レコード全体を読む → 書き戻す」だったので、その隙に失効(rotateVrk)が
+  // 走ると **失効前の keyset が書き戻され、失効させたパスキーがまた開いた**。
+  resetDevice();
+  await seed();
+
+  // 別コンテキストが touch() の read と write の間に setUnlocked したのを再現する:
+  // 先に「古いレコードを読んだ状態」を作り、あとから新しい keyset を書く。
+  const before = (await chrome.storage.session.get('unlocked')).unlocked;
+  const rotated = { ...before, keyset: { ...before.keyset, keyEpoch: 99 } };
+  await chrome.storage.session.set({ unlocked: rotated });
+
+  await session.touch();
+
+  const after = (await chrome.storage.session.get('unlocked')).unlocked;
+  assert.equal(after.keyset.keyEpoch, 99, 'touch() が古い keyset を書き戻している（失効が無効化される）');
+  const at = (await chrome.storage.session.get('unlockedAt')).unlockedAt;
+  assert.equal(typeof at, 'number', '時刻が別キーに書かれていない');
 });
 
 test('保管庫と keyset は同じトランザクションで書かれる（世代が食い違わない）', async () => {
@@ -341,6 +361,81 @@ test('★ 別のアカウントの署名鍵を持つファイルは取り込ま�
   await assert.rejects(
     () => vc.importBackup(JSON.stringify(doc), true),
     (e) => e.code === 'signkey_mismatch',
+  );
+});
+
+test('★ 知らない解錠経路が増えるバックアップは、確認なしに取り込まない', async () => {
+  // 保管庫の鍵を握った相手は、正規の手順どおり自分用のスロットを1個作って足せる。
+  // 中身の辻褄は完全に合うので暗号では検出できない。人間に見せて止めるのが唯一の砦。
+  resetDevice();
+  const { acc } = await seed([newItem({ name: 'A', password: 'p' })]);
+  const accountId = acc.secrets.accountId;
+  const st = await store.loadState();
+
+  const { createSlot, subKeys, SLOT_PASSKEY: SP } = await import('../src/envelope.js');
+  const evil = createSlot({
+    vrk: acc.secrets.vrk,
+    accountId,
+    kek: randomBytes(32), // 攻撃者が選んだ KEK
+    kemPubWrapKey: subKeys(acc.secrets.vrk, accountId).kemPubWrap,
+    slotMeta: {
+      type: SP, credId: 'cred-evil', deviceId: 'dev-evil',
+      deviceLabel: 'test', // 既存と同じ名前にして紛れ込ませる
+      kdfSalt: randomBytes(32), keyEpoch: st.keyset.keyEpoch, createdAt: now(),
+    },
+  });
+  const text = buildArchive({
+    accountId: st.keyset.accountId,
+    keyset: { ...st.keyset, slots: [...st.keyset.slots, evil] },
+    vault: st.vault,
+    createdAt: now(),
+  });
+
+  const res = await vc.importBackup(text, false);
+  assert.equal(res.applied, false, '知らない解錠経路が増えるのに黙って取り込んでいる');
+  assert.equal(res.gainedSlots.length, 1);
+  assert.equal(res.gainedSlots[0].type, SP);
+
+  // 手元の状態は変わっていない
+  const after = await store.loadState();
+  assert.equal(after.keyset.slots.length, st.keyset.slots.length);
+});
+
+test('★ 宛先を差し替えられたスロットは、解錠時に専用エラーで止まる', async () => {
+  // 差し替えは「鍵が違う」ではないので、DecryptError のままだと
+  // 「復旧キーは合っているはずなのに開かない」としか見えない。
+  resetDevice();
+  const { createAccount: ca, subKeys, openSlot, kekForPasskeySlot, slotObjectId, SlotTamperError } =
+    await import('../src/envelope.js');
+  const { seal } = await import('../src/aead.js');
+  const { KIND } = await import('../src/format.js');
+  const { kemKeygen } = await import('../src/pq.js');
+
+  const prf = randomBytes(32);
+  const ds = randomBytes(32);
+  const a = ca({ prfOutput: prf, deviceSecret: ds, credId: 'c', deviceId: 'd', deviceLabel: 'x', now: now() });
+  const accountId = a.secrets.accountId;
+  const slot = a.keyset.slots.find((s) => s.type === 'passkey');
+
+  // 手つかずなら普通に開く（誤検知していないこと）
+  const kek = kekForPasskeySlot(prf, ds, slot, accountId);
+  assert.equal(openSlot(accountId, slot, kek).length, 32);
+
+  // 宛先だけ第三者の公開鍵に差し替える
+  const sub = subKeys(a.secrets.vrk, accountId);
+  const tampered = {
+    ...slot,
+    encKemPub: toB64url(
+      seal(sub.kemPubWrap, kemKeygen().publicKey, {
+        kind: KIND.KEM_PUB, accountId, objectId: slotObjectId(slot), objectVersion: 0, keyEpoch: slot.keyEpoch,
+      }),
+    ),
+  };
+  const kek2 = kekForPasskeySlot(prf, ds, tampered, accountId);
+  assert.throws(
+    () => openSlot(accountId, tampered, kek2),
+    (e) => e instanceof SlotTamperError && e.code === 'slot_tampered',
+    '差し替えが検出されていない（ローテーションで新しい鍵を渡してしまう）',
   );
 });
 

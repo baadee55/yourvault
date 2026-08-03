@@ -14,6 +14,7 @@ import {
   SLOT_PASSKEY,
   SLOT_RECOVERY,
   DecryptError,
+  SlotTamperError,
 } from '../src/envelope.js';
 import { randomBytes, timingSafeEqual, toB64url, fromB64url } from '../src/bytes.js';
 
@@ -84,9 +85,15 @@ test('スロットの入れ替え攻撃: 別スロットのレコードを混ぜ
   const rec = f.keyset.slots.find((s) => s.type === SLOT_RECOVERY);
   const kek = kekForPasskeySlot(f.prf, f.deviceSecret, pk, accountId);
 
-  // サーバがパスキースロットの encVrk を復旧スロットのものに差し替えた
+  // パスキースロットの encVrk を復旧スロットのものに差し替えた
+  // ★ checkSlot（KEK層）は通るので「鍵が違う」ではありえない＝VRK 層が
+  //   自分の知らないところで作り直されている。素の DecryptError ではなく
+  //   SlotTamperError で落として、利用者に「改変の疑い」と正しく伝える。
   const frankenstein = { ...pk, encVrk: rec.encVrk };
-  assert.throws(() => openSlot(accountId, frankenstein, kek), DecryptError);
+  assert.throws(
+    () => openSlot(accountId, frankenstein, kek),
+    (e) => e instanceof SlotTamperError && e.code === 'slot_tampered',
+  );
 
   // check だけ別スロットのものに差し替え
   assert.equal(checkSlot(accountId, { ...pk, check: rec.check }, kek), false);

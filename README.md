@@ -13,7 +13,7 @@ Chrome / Edge extension only. Everything runs locally.
 
 This is an **experimental project by one developer**. It has **not been audited by anyone**.
 
-- The cryptographic core has 146 tests, including the full recovery path.
+- The cryptographic core has 149 tests, including the full recovery path.
 - The end-to-end recovery flow **has been verified once on real hardware** (one PC, one authenticator).
 - It has **not** been tested across multiple devices, multiple authenticator vendors, or over time.
 - No third party has reviewed the design or the code.
@@ -125,7 +125,7 @@ cd yourvault
 npm install
 node scripts/fix-extension-id.mjs   # generates your own extension key (offline, no Google account)
 npm run build
-npm test                            # 146 tests
+npm test                            # 149 tests
 ```
 
 Then `chrome://extensions` → enable Developer mode → **Load unpacked** → select the `extension/` folder.
@@ -176,18 +176,19 @@ If a CSV has no password column, the import **fails loudly** instead of reportin
 ## Known limitations
 
 - **Revoking a passkey does not evict an attacker who already had the vault key.**
-  Rotation re-wraps every remaining unlock slot using a KEM public key that is stored
-  under the *old* vault key, and nothing binds that stored public key to the private half
-  its owner actually holds. Someone who reached the vault key once — an unlocked,
-  compromised device — can substitute their own public key into a slot before being
-  revoked; the next rotation then hands them the new key, while silently killing that slot
-  for its rightful owner. The daily passkey keeps working, so nothing looks wrong.
-  Rotation is deliberately possible without touching your authenticator, so no secret is
-  available at rotation time that could detect the substitution.
-  **If a device was compromised while unlocked, do a full recovery** (which mints an
-  entirely new key set and a new recovery kit) rather than revoking that device's passkey.
-  This is a design gap, found by audit and reproduced; a fix that makes the substitution
-  loudly detectable is planned.
+  The keyset has no authenticity anchor that a vault-key holder cannot produce. Someone
+  who reached the vault key once — an unlocked, compromised device — can either swap their
+  own KEM public key into a surviving unlock slot, or simply *add* a slot of their own.
+  Either way the next rotation re-wraps the new vault key for them, so revoking a passkey
+  hands the attacker the replacement instead of locking them out. Rotation is deliberately
+  possible without touching your authenticator, so no secret exists at rotation time that
+  could tell a real slot from a planted one. Both variants are reproduced in the test
+  suite. What the code does now is make them *loud* rather than silent:
+  a swapped public key fails with a distinct "this slot may have been tampered with" error
+  the next time its owner unlocks, and importing a backup that contains an unlock path
+  this device does not already know about requires an explicit confirmation.
+  **If a device was compromised while the vault was unlocked, do a full recovery**
+  (which mints an entirely new key set and a new recovery kit) — revoking is not enough.
 - **Passkey signatures are not post-quantum** (see above). Confidentiality is.
 - **The device secret is not hardware-sealed.** It is protected by a non-extractable
   `CryptoKey`, which resists reading the profile directory, but not arbitrary code
@@ -210,7 +211,7 @@ core/            Crypto core — pure JS, no DOM, runs in Node and the browser
   src/vault.js     vault model, rollback detection
   src/archive.js   backup / export format
   src/import/      Bitwarden + generic CSV importers
-  test/            146 tests
+  test/            149 tests
 extension/       Chrome MV3 extension (the only client)
 scripts/         build + extension-ID pinning
 ```

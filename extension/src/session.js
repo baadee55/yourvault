@@ -22,12 +22,14 @@
  */
 
 const KEY = 'unlocked';
+/** 最終操作時刻だけを置くキー。鍵素材と分けてある（touch() のコメント参照）。 */
+const AT_KEY = 'unlockedAt';
 export const DEFAULT_LOCK_MINUTES = 5;
 
 function b64(bytes) {
-  let s = '';
-  for (const b of bytes) s += String.fromCharCode(b);
-  return btoa(s).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  // ★ 1バイトずつ文字列連結すると、鍵の前半部分のコピーが不変文字列として
+  //   バイト数ぶん散らばる（ロックしても消せない）。1回で作る。
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 function unb64(str) {
@@ -47,6 +49,7 @@ function unb64(str) {
  * @param {string} s.token
  */
 export async function setUnlocked(s) {
+  const now = Date.now();
   await chrome.storage.session.set({
     [KEY]: {
       vrk: b64(s.vrk),
@@ -54,8 +57,9 @@ export async function setUnlocked(s) {
       signSeed: b64(s.signSeed),
       keyset: s.keyset,
       vaultRecord: s.vaultRecord ?? null,
-      at: Date.now(),
+      at: now,
     },
+    [AT_KEY]: now,
   });
 }
 
@@ -66,12 +70,19 @@ export async function setUnlocked(s) {
  *   「自動ロック 5 分」を過ぎても保管庫が復号可能なままだった。
  *   ロックを暗号学的に意味のある状態にするには、消費側で必ず見る。
  */
+/** 最終操作時刻。**鍵素材とは別のキー**に置く（理由は touch() を参照）。 */
+async function lastAt() {
+  const t = (await chrome.storage.session.get(AT_KEY))[AT_KEY];
+  return typeof t === 'number' ? t : null;
+}
+
 export async function getUnlocked() {
   const v = (await chrome.storage.session.get(KEY))[KEY];
   if (!v) return null;
+  const at = (await lastAt()) ?? v.at;
   const minutes = await lockMinutes();
-  if (Date.now() - v.at > minutes * 60_000) {
-    await chrome.storage.session.remove(KEY);
+  if (Date.now() - at > minutes * 60_000) {
+    await chrome.storage.session.remove([KEY, AT_KEY]);
     return null;
   }
   return {
@@ -80,24 +91,36 @@ export async function getUnlocked() {
     signSeed: unb64(v.signSeed),
     keyset: v.keyset,
     vaultRecord: v.vaultRecord,
-    at: v.at,
+    at,
   };
 }
 
+/**
+ * 自動ロックの時計を進める。
+ *
+ * ★ **時刻だけを書く**。鍵素材には触らない。
+ *   以前はレコード全体を読んで `at` を書き換えて戻していたので、
+ *   read → (await) → write の間に別コンテキストが setUnlocked() すると、
+ *   **古い vrk / keyset / vaultRecord がそのまま書き戻されていた**（監査で検出）。
+ *   拡張のページと Service Worker は別プロセスで、どちらも毎操作これを呼ぶ。
+ *   最悪の筋: 失効（rotateVrk）の直後にポップアップ側の touch が着地して
+ *   **失効前の keyset に戻る**＝失効させたパスキーがまた開くようになり、
+ *   しかも画面は「失効しました」と出したまま。
+ *   時刻を別キーにすれば、この経路自体が消える。
+ */
 export async function touch() {
-  const v = (await chrome.storage.session.get(KEY))[KEY];
-  if (!v) return;
+  const at = await lastAt();
+  if (at === null) return; // ロック済み or 未解錠
   const minutes = await lockMinutes();
-  if (Date.now() - v.at > minutes * 60_000) {
-    await chrome.storage.session.remove(KEY);
+  if (Date.now() - at > minutes * 60_000) {
+    await chrome.storage.session.remove([KEY, AT_KEY]);
     return;
   }
-  v.at = Date.now();
-  await chrome.storage.session.set({ [KEY]: v });
+  await chrome.storage.session.set({ [AT_KEY]: Date.now() });
 }
 
 export async function lock() {
-  await chrome.storage.session.remove(KEY);
+  await chrome.storage.session.remove([KEY, AT_KEY]);
 }
 
 export async function isUnlocked() {

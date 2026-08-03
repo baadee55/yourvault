@@ -23,6 +23,7 @@ import {
   kekForPasskeySlot,
   kekForRecoverySlot,
   deriveRecoveryAuth,
+  SlotTamperError,
   SLOT_PASSKEY,
   SLOT_RECOVERY,
 } from '../src/envelope.js';
@@ -368,9 +369,11 @@ test('攻撃: サーバが別アカウントのスロットを混ぜても開か
   assert.equal(checkSlot(a.acc.secrets.accountId, slotB, kekA), false);
   // A のスロットの中身を B のものに差し替える
   assert.equal(checkSlot(a.acc.secrets.accountId, { ...slotA, encVrk: slotB.encVrk }, kekA), true, 'check は KEK 層なので通る');
+  // ★ check（KEK層）は通るので「鍵が違う」ではありえない＝VRK 層が差し替わっている。
+  //   素の DecryptError ではなく SlotTamperError で落として理由を伝える。
   assert.throws(
     () => openSlot(a.acc.secrets.accountId, { ...slotA, encVrk: slotB.encVrk }, kekA),
-    DecryptError,
+    (e) => e instanceof SlotTamperError && e.code === 'slot_tampered',
     'VRK 層で必ず落ちること',
   );
 });

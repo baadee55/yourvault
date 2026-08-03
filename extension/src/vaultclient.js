@@ -32,6 +32,7 @@ import {
   checkSlot,
   kekForPasskeySlot,
   kekForRecoverySlot,
+  SlotTamperError,
   SLOT_PASSKEY,
   SLOT_RECOVERY,
 } from '../../core/src/envelope.js';
@@ -54,7 +55,7 @@ import { getDeviceSecret, getDeviceId, resetDeviceSecret } from './device.js';
 import * as store from './localstore.js';
 import * as session from './session.js';
 
-export { PasskeyError, RollbackError, SignatureError, ArchiveError, selfTest, rpId };
+export { PasskeyError, RollbackError, SignatureError, ArchiveError, SlotTamperError, selfTest, rpId };
 export { newItem };
 
 const now = () => Math.floor(Date.now() / 1000);
@@ -281,9 +282,40 @@ export async function save(items, meta = {}, baseSeq = undefined) {
     items,
     meta,
   });
+
+  // ★ 保存する前に「解錠状態を保持できる大きさか」を見る。
+  //   session は chrome.storage.session（上限 10MB）に置くが、保管庫の実体は
+  //   IndexedDB（実質無制限）。順序が saveState → setUnlocked なので、
+  //   大きすぎると **IndexedDB には入ったのに session に入らない** 状態になり、
+  //   以後 unlock / 端末追加 / 復旧の全経路が同じ所で落ちて二度と開けない。
+  //   サーバが無く、これが唯一の保管庫である以上、入る前に断るしかない（監査で検出）。
+  if (!fitsInSession(vault)) {
+    throw new VaultTooLargeError();
+  }
+
   await store.saveState({ keyset: s.keyset, vault });
   await session.setUnlocked({ ...s, vaultRecord: vault });
   return vault.seq;
+}
+
+/** chrome.storage.session の上限(10MB)に対する安全枠。base64 と JSON の膨張込みで見る。 */
+const SESSION_BUDGET_BYTES = 6 * 1024 * 1024;
+
+function fitsInSession(vault) {
+  // blob は base64url 文字列。keyset 等の同居分も含めて余裕をみる。
+  return (vault?.blob?.length ?? 0) + (vault?.sig?.length ?? 0) <= SESSION_BUDGET_BYTES;
+}
+
+export class VaultTooLargeError extends Error {
+  constructor() {
+    super(
+      '保管庫が大きすぎて、この拡張では解錠状態を保持できません（およそ 4MB が上限）。' +
+        '添付や長いメモを減らすか、分けて取り込んでください。' +
+        ' / The vault is too large for this extension to keep unlocked (about 4 MB max).',
+    );
+    this.name = 'VaultTooLargeError';
+    this.code = 'vault_too_large';
+  }
 }
 
 // ---------------------------------------------------------------------------
@@ -365,11 +397,29 @@ export async function importBackup(text, force = false) {
     .filter((s) => !incKeys.has(slotKey(s)))
     .map((s) => ({ type: s.type, label: s.deviceLabel ?? null }));
 
-  if ((older || lostSlots.length > 0) && !force) {
+  // ★ 「増える解錠経路」も止める理由になる（監査で検出）。
+  //
+  //   消える経路しか見ていなかったので、**知らないパスキーが1本増えているファイル**が
+  //   無言で通っていた。保管庫の鍵を握った相手は、正規の手順どおり自分用のスロットを
+  //   1個作って足すだけでよく、中身の辻褄は完全に合う（＝暗号では検出できない）。
+  //   足されたスロットはローテーションを越えて生き残るので、パスキーを失効させても
+  //   相手は残り続ける。ここで人間に見せて止めるのが唯一の砦。
+  //
+  //   同時に「失効させたはずのパスキーが、古いバックアップの復元で黙って復活する」
+  //   問題も塞がる（同じ「増えた経路」として出る）。
+  const curKeys = new Set((state.keyset?.slots ?? []).map(slotKey));
+  const gainedSlots = state.keyset
+    ? (inc.keyset.slots ?? [])
+        .filter((s) => !curKeys.has(slotKey(s)))
+        .map((s) => ({ type: s.type, label: s.deviceLabel ?? null }))
+    : [];
+
+  if ((older || lostSlots.length > 0 || gainedSlots.length > 0) && !force) {
     return {
       applied: false,
       older,
       lostSlots,
+      gainedSlots,
       incoming: { seq: incSeq, keyEpoch: incEpoch },
       current: seen,
     };
@@ -414,7 +464,14 @@ export async function importBackup(text, force = false) {
     resetSeen: force && older,
   });
   await session.lock(); // 取り込んだら必ずロックし直す（古い鍵を持ち越さない）
-  return { applied: true, older, lostSlots, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
+  return {
+    applied: true,
+    older,
+    lostSlots,
+    gainedSlots,
+    incoming: { seq: incSeq, keyEpoch: incEpoch },
+    current: seen,
+  };
 }
 
 // ---------------------------------------------------------------------------

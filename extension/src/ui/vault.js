@@ -66,6 +66,8 @@ async function guard(label, fn) {
       banner(t('errSignature'), 'err');
     } else if (e instanceof vc.PasskeyError || e instanceof ArchiveError || e instanceof BitwardenImportError) {
       banner(esc(e.message), 'err');
+    } else if (e?.code === 'slot_tampered') {
+      banner(t('errSlotTampered'), 'err');
     } else if (e?.code === 'device_secret_lost') {
       banner(t('errDeviceSecretLost'), 'err');
     } else if (e?.message === 'locked') {
@@ -129,28 +131,46 @@ function download(filename, text, mime = 'application/json') {
 let kitOpen = false;
 let kitKeepAlive = null;
 
+/** 編集ダイアログで平文が入る欄（ロック時に必ず空にする） */
+const EDITOR_SECRET_FIELDS = ['it-name', 'it-user', 'it-pass', 'it-totp', 'it-origins', 'it-notes'];
+/** 下書きとして預かる欄（種別の select も戻さないと編集が壊れる） */
+const EDITOR_FIELDS = [...EDITOR_SECRET_FIELDS, 'it-type'];
+/** ロック中に預かる下書き。次に解錠したら戻す。 */
+let editorDraft = null;
+
 /**
  * ★ ロックしたら「画面から消す」まで含めてロックである。
  *   自動ロック後に席を離れる、というまさに想定している状況で
  *   タブに平文が残っていては意味がない。
  *
- * ただし例外が2つある:
- *   1. 復旧キット表示中は消さない（上記／消すと永久に復元不能になる）
- *   2. 編集中のダイアログは閉じるが、**入力内容は消さない**
- *      （長いメモを書いている最中に無言で全部消えるのは、
- *        守るべきものを守るどころか利用者の作業を破壊しているだけ）
+ * ★ 編集中の入力欄も**必ず空にする**。
+ *   以前はここを飛ばしていた（長いメモを書いている最中に消えるのを避けるため）。
+ *   だが飛ばすと、ロック後もパスワードと TOTP シードが `#it-pass` / `#it-totp` に
+ *   平文で残る。DevTools でも読めるし、input の値はタブ復元の対象でもある。
+ *   同じ理由で復旧キーの欄は消していたのに、パスワードだけ残っていた（監査で検出）。
+ *   → 消したうえで**下書きを JS 側に預かり**、次の解錠で戻す。両方成り立つ。
+ *
+ * 例外は1つだけ: 復旧キット表示中は消さない（消すと永久に復元不能になる）。
  */
 function wipeLocalState() {
   items.length = 0;
   items = [];
   meta = {};
-  editingId = null;
   restoreArchiveText = null;
   for (const id of ['rows', 'slots', 'backup-warn', 'rec-info', 'selftest-out', 'imp-report']) {
     const el = $(id);
     if (el) el.innerHTML = '';
   }
-  for (const id of ['filter', 'rec-key', 'imp-pass']) {
+
+  // 編集中なら下書きを預かってから空にする
+  const dlgItem = $('dlg-item');
+  if (dlgItem?.open) {
+    editorDraft = { id: editingId };
+    for (const id of EDITOR_FIELDS) editorDraft[id] = $(id)?.value ?? '';
+  }
+  editingId = null;
+
+  for (const id of ['filter', 'rec-key', 'imp-pass', ...EDITOR_SECRET_FIELDS]) {
     const el = $(id);
     if (el) el.value = '';
   }
@@ -160,6 +180,20 @@ function wipeLocalState() {
     if (kitOpen && d.id === 'dlg-kit') continue; // 唯一の復旧キーを閉じない
     d.close();
   }
+}
+
+/** 解錠し直したら、預かっていた下書きを戻す。 */
+function restoreEditorDraft() {
+  if (!editorDraft) return;
+  const d = editorDraft;
+  editorDraft = null;
+  editingId = d.id;
+  for (const id of EDITOR_FIELDS) {
+    const el = $(id);
+    if (el) el.value = d[id] ?? '';
+  }
+  $('dlg-item')?.showModal();
+  banner(t('draftRestored'), 'warn');
 }
 
 chrome.storage.session.onChanged.addListener((changes) => {
@@ -290,6 +324,10 @@ async function renderSlots() {
           const passkeys = s.keyset.slots.filter((x) => x.type === 'passkey');
           if (passkeys.length <= 1) throw new Error(t('lastPasskey'));
           if (!confirm(isMine ? t('confirmRevokeSelf') : t('confirmRevoke'))) return;
+          // ★ 失効は「鍵を作り直す」操作だが、既に保管庫の鍵を握られていた場合は
+          //   追い出せない（ローテーションが、保存されている宛先をそのまま信じるため）。
+          //   ここで一度だけ問い、該当するなら完全復旧へ誘導する。
+          if (confirm(t('confirmRevokeCompromised'))) return;
           const rv = await vc.revokeSlot((x) => x.type === 'passkey' && x.credId === slot.credId && x.deviceId === slot.deviceId);
           if (rv.seq !== null) loadedSeq = rv.seq;
           banner(t('revokedOk'));
@@ -383,7 +421,19 @@ function showKit(kitText, archive) {
 
     kitOpen = true;
     // 表示中は自動ロックさせない。紙に書き写す時間は5分を普通に超える。
-    kitKeepAlive = setInterval(() => session.touch().catch(() => {}), 60_000);
+    // ★ ただし**無期限にはしない**。開きっぱなしで席を離れると、唯一の復旧キーを
+    //   画面に出したまま保管庫が解錠され続ける。書き写すのに要る時間だけ延ばす。
+    const KIT_KEEPALIVE_LIMIT_MS = 30 * 60_000;
+    const keepAliveUntil = Date.now() + KIT_KEEPALIVE_LIMIT_MS;
+    kitKeepAlive = setInterval(() => {
+      if (Date.now() > keepAliveUntil) {
+        clearInterval(kitKeepAlive);
+        kitKeepAlive = null;
+        banner(t('kitKeepAliveExpired'), 'warn');
+        return;
+      }
+      session.touch().catch(() => {});
+    }, 60_000);
     session.touch().catch(() => {});
 
     // ★ Escape で閉じさせない。
@@ -409,6 +459,12 @@ function showKit(kitText, archive) {
     //   解決しないと guard() の await が戻らず、finally の busy(false) が走らないので
     //   画面のボタンが全部無効のまま固まる（実際にそうなっていた）。
     dlg.addEventListener('close', finish, { once: true });
+    // ★ タブごと閉じられた場合、finish() は走らない。
+    //   別窓に印刷用の復旧キーが出たまま、誰も片付けない状態になるので、
+    //   ここで確実に閉じる。
+    addEventListener('pagehide', () => {
+      if (printWin && !printWin.closed) { try { printWin.close(); } catch { /* 手で閉じた場合 */ } }
+    }, { once: true });
 
     dlg.showModal();
     $('kit-ack').onchange = () => { $('kit-close').disabled = !$('kit-ack').checked; };
@@ -475,6 +531,7 @@ $('btn-unlock').addEventListener('click', () =>
     render();
     await renderSlots();
     await renderBackupWarning();
+    restoreEditorDraft(); // 自動ロックで預かった書きかけを戻す
   }),
 );
 
@@ -596,11 +653,16 @@ $('rec-go').addEventListener('click', () =>
       const res = await vc.importBackup(restoreArchiveText, false);
       if (!res.applied) {
         if (res.older && !confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
-        if (res.lostSlots?.length) {
-          const list = res.lostSlots
+        const slotList = (arr) =>
+          arr
             .map((s) => '- ' + (s.type === 'recovery' ? t('slotRecovery') : (s.label || t('slotPasskey'))))
             .join('\n');
-          if (!confirm(t('slotsLostConfirm', res.lostSlots.length, list))) return;
+        if (res.lostSlots?.length) {
+          if (!confirm(t('slotsLostConfirm', res.lostSlots.length, slotList(res.lostSlots)))) return;
+        }
+        // ★ 増える解錠経路は、消える経路より危ない。必ず人間に見せる。
+        if (res.gainedSlots?.length) {
+          if (!confirm(t('slotsGainedConfirm', res.gainedSlots.length, slotList(res.gainedSlots)))) return;
         }
         // ★ 上書きする前に、いまの状態を丸ごと控える。
         //   取り込みは破壊的なのに、それを正当化する「端末の追加」はこの後で、

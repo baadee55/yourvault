@@ -382,6 +382,51 @@ const M = {
     ja: (m) => `バックアップを保存できませんでした（保存されていません）: ${m}`,
     en: (m) => `The backup was NOT saved: ${m}`,
   },
+  kitKeepAliveExpired: {
+    ja: '⚠️ 復旧キットを長時間開いたままです。まもなく自動ロックします。先に印刷か書き写しを終えてください。',
+    en: '⚠️ The recovery kit has been open a long time. Auto-lock will resume shortly — finish printing or copying it now.',
+  },
+  draftRestored: {
+    ja: '自動ロック前に編集していた内容を戻しました。保存し直してください。',
+    en: 'Restored what you were editing before the auto-lock. Save it again.',
+  },
+  slotsGainedConfirm: {
+    ja: (n, list) =>
+      `⚠️ このバックアップには、いまこの端末が知らない解錠経路が ${n} 個入っています:\n${list}\n\n` +
+      '身に覚えがなければ取り込まないでください。' +
+      '保管庫の鍵を知った第三者が自分用の経路を足したファイルだと、' +
+      '取り込んだ後にパスキーを失効させても相手を追い出せません。\n\n' +
+      '（自分で別の端末を登録した後のバックアップなら正常です）\n\n続けますか？',
+    en: (n, list) =>
+      `⚠️ This backup contains ${n} unlock path(s) this device does not know about:\n${list}\n\n` +
+      'Do not import it if you do not recognise them. If someone who learned your vault key ' +
+      'added a path of their own, revoking your passkeys afterwards will not evict them.\n\n' +
+      '(This is normal for a backup taken after you enrolled another device.)\n\nContinue?',
+  },
+  errSlotTampered: {
+    ja:
+      '<b>この解錠経路は改変されている可能性があります</b>。<br>' +
+      '鍵は正しいのに中身が開けない、または保存されている宛先があなたの鍵と一致しません。<br>' +
+      '別のバックアップファイルを試してください。開けたら、パスキーの失効ではなく' +
+      '<b>「完全復旧」</b>で鍵一式を作り直してください。',
+    en:
+      '<b>This unlock path may have been tampered with.</b><br>' +
+      'Your key is correct but the envelope will not open, or the stored public key does not ' +
+      'match yours.<br>Try another backup file. If one opens, use <b>Full recovery</b> to mint an ' +
+      'entirely new key set — revoking the passkey is not enough.',
+  },
+  confirmRevokeCompromised: {
+    ja:
+      'この端末が「解錠したまま」の状態で乗っ取られた可能性はありますか？\n\n' +
+      '【はい（OK）】の場合、失効では追い出せません。この操作を中止して、' +
+      '「バックアップから復元」→「完全復旧」を行ってください。\n\n' +
+      '【いいえ（キャンセル）】なら、このまま失効を続けます。',
+    en:
+      'Could this device have been compromised while the vault was unlocked?\n\n' +
+      'If YES (OK): revoking will not evict the attacker. Stop here and use ' +
+      '"Restore from backup" → "Full recovery" instead.\n\n' +
+      'If NO (Cancel): the revoke will continue.',
+  },
   thisDevice: { ja: 'いま使っている端末', en: 'the device you are using now' },
   deviceNamePlaceholder: {
     ja: '例: 自宅PC / 仕事用ノート / YubiKey（個人情報は書かない）',

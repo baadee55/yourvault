@@ -189,6 +189,58 @@ export function checkSlot(accountId, slot, kek) {
  * スロットを開いて VRK を取り出す。
  * @throws {DecryptError} KEK が違う・改竄・別文脈の暗号文
  */
+/**
+ * このスロットに保存されている KEM 公開鍵が、いま手元にあるシードのものかを確かめる。
+ *
+ * ★ なぜ要るか（監査で再現済みの穴への検出手段）
+ *   `encKemSeed`(KEK層) と `encKemPub`(VRK層) は別々に置かれていて、両者を結び付ける
+ *   値が無い。`rotateVrk` は `encKemPub` を無検証で信じて新しい VRK を封入するので、
+ *   VRK を握った相手が生き残るスロットの `encKemPub` を自分の公開鍵に差し替えると、
+ *   **失効させた次のローテーションで新しい VRK がその相手に渡る**。
+ *   そのスロットの正当な持ち主は開けなくなるが、他のパスキーは動き続けるので無症状。
+ *
+ * ★ 防げはしない。VRK を持つ相手は正規クライアントと同じことができ、
+ *   `rotateVrk` は「認証器を触らずに回す」ために KEK を持たない＝回転時点で検証できない。
+ *   ここでできるのは「持ち主が次に解錠した瞬間に**大声で気づく**」ことだけ。
+ *   パスキーは毎日使うので実質すぐ気づく。復旧スロットは使う時まで気づけないが、
+ *   少なくとも「復旧キーが違います」ではなく「改竄されています」と正しく出せる。
+ *
+ * ★ 形式は変えない。`pq.kemKeygen(seed)` は決定的なので、シードから公開鍵を作り直して
+ *   突き合わせるだけでよい（実測で確認済み）。既存の保管庫はそのまま開く。
+ *
+ * 注意: 「スロットを**増やす**」変種はこれでは止まらない（攻撃者は seed も pub も
+ *   自分で正しく作れる）。そちらは取り込み時に「増えたスロット」を報告して止める。
+ */
+function assertKemPubMatchesSeed(accountId, slot, seed, vrk) {
+  if (typeof slot.encKemPub !== 'string' || !slot.encKemPub) {
+    throw new SlotTamperError('この解錠スロットに KEM 公開鍵がありません（改変された可能性があります）');
+  }
+  const kemPubWrap = deriveSub(vrk, accountId, INFO.KEM_PUB_WRAP);
+  let mine = null;
+  try {
+    const storedPub = open(kemPubWrap, fromB64url(slot.encKemPub), slotCtxVrk(accountId, slot, KIND.KEM_PUB));
+    mine = pq.kemKeygen(seed).publicKey;
+    if (!timingSafeEqual(storedPub, mine)) {
+      throw new SlotTamperError(
+        'この解錠スロットの KEM 公開鍵が、あなたの鍵と一致しません。' +
+          '保管庫の鍵を握った第三者に差し替えられた可能性があります。' +
+          '**パスキーの失効ではなく「完全復旧」**（鍵一式の作り直し）を行ってください。',
+      );
+    }
+  } finally {
+    clean(kemPubWrap);
+  }
+}
+
+/** スロットの KEM 公開鍵が持ち主のものと食い違う＝差し替えの疑い。 */
+export class SlotTamperError extends Error {
+  constructor(message) {
+    super(message);
+    this.name = 'SlotTamperError';
+    this.code = 'slot_tampered';
+  }
+}
+
 export function openSlot(accountId, slot, kek) {
   // 不変条件2: 何をする前にも必ず検算する。
   if (!checkSlot(accountId, slot, kek)) throw new DecryptError('slot check value mismatch');
@@ -203,8 +255,36 @@ export function openSlot(accountId, slot, kek) {
     // ★ ただし **再試行しても回復しない**。decapsulate は (ct, sk) に対して決定的なので、
     //   同じ入力なら永久に同じ失敗になる（以前ここに「もう一度試せば回復しうる」と
     //   書いていたのは誤り）。回復させたいなら rotateVrk で封入し直すしかない。
-    const vrk = open(wrapKey, fromB64url(slot.encVrk), slotCtxVrk(accountId, slot, KIND.ENVELOPE));
-    if (vrk.length !== KEY_LEN) throw new DecryptError();
+    let vrk;
+    try {
+      vrk = open(wrapKey, fromB64url(slot.encVrk), slotCtxVrk(accountId, slot, KIND.ENVELOPE));
+      if (vrk.length !== KEY_LEN) throw new DecryptError();
+    } catch (e) {
+      if (!(e instanceof DecryptError)) throw e;
+      // ★ ここに来た時点で checkSlot は通っている＝**KEK は正しい**。
+      //   つまり「鍵が違う」ではありえない。正しい鍵なのに封筒が開かないのは、
+      //   VRK 層（kemCt / encVrk）が自分の知らないところで作り直されたということ。
+      //   典型は、VRK を握った相手がこのスロットの encKemPub を自分の公開鍵へ
+      //   差し替えたあとにローテーションが走った場合（監査で再現済み）。
+      //   ここを素の DecryptError のままにすると、利用者には
+      //   「復旧キーは合っているはずなのに開かない」としか見えない。
+      throw new SlotTamperError(
+        'この解錠スロットは、鍵は正しいのに中身が開けません。' +
+          '保管庫の鍵を握った第三者に宛先を差し替えられた可能性があります' +
+          '（バックアップファイルの破損でも起こります）。' +
+          'ほかのバックアップを試し、開けたら**完全復旧**で鍵一式を作り直してください。',
+      );
+    }
+
+    // ★ VRK が取れて初めて encKemPub を開ける（VRK 由来鍵で包まれているため）。
+    //   ここで「保存されている宛先＝自分の宛先」を確かめる。詳細は関数の説明。
+    //   差し替えは**ローテーションが走る前**にこれで捕まる＝新しい VRK を渡す前に止まる。
+    try {
+      assertKemPubMatchesSeed(accountId, slot, seed, vrk);
+    } catch (e) {
+      clean(vrk);
+      throw e;
+    }
     return vrk;
   } finally {
     clean(seed, shared, wrapKey);
