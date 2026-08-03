@@ -11,6 +11,7 @@ import assert from 'node:assert/strict';
 
 import { importAny, BitwardenImportError } from '../src/import/index.js';
 import { mapColumns, guessSource, importGenericCsv } from '../src/import/generic.js';
+import { parseCsv } from '../src/import/bitwarden.js';
 
 const NOW = 1_700_000_000;
 
@@ -196,6 +197,35 @@ test('本物の password 列があれば、hint 列に惑わされない', () =>
   const { items } = importAny(raw, undefined, NOW);
   assert.equal(items[0].password, 'realpass');
   assert.equal(items[0].extra.password_hint, 'my dog');
+});
+
+test('★ Bitwarden CSV 判定の枝も「0件成功」にしない', () => {
+  // detectFormat は login_uri / login_username / login_password の「どれか1つ」で
+  // Bitwarden CSV と判定するので、パスワード列の無いファイルもこの枝に来る。
+  // 汎用CSV側にだけ保護があり、この枝は素通りしていた（監査で検出）。
+  const headerOnly = csv(['folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp']);
+  assert.throws(() => importAny(headerOnly, undefined, NOW), (e) => e.code === 'empty');
+
+  const noPassword = csv([
+    'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username',
+    ',,login,A,,,0,https://a.com,user',
+  ]);
+  assert.throws(
+    () => importAny(noPassword, undefined, NOW),
+    (e) => e.code === 'no_password_column',
+    'パスワードが1件も無いのに成功として返している',
+  );
+});
+
+test('★ 同名の列があってもパスワードが空で上書きされない', () => {
+  // 末尾に空の重複列があると、後ろが前を上書きして password が '' になり、
+  // それでも「取り込み成功」と表示されていた（監査で検出）。
+  const rows = parseCsv(csv(['name,password,password', 'A,realpass,']));
+  assert.equal(rows[0].password, 'realpass');
+  assert.equal(rows[0]['password#2'], '');
+
+  const { items } = importAny(csv(['name,url,username,password,password', 'A,https://a.com,u,realpass,']), undefined, NOW);
+  assert.equal(items[0].password, 'realpass', 'パスワードが空で上書きされている');
 });
 
 test('製品の推定は表示用（処理の分岐には使わない）', () => {

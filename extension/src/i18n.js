@@ -378,6 +378,30 @@ const M = {
     ja: '復旧キーが違います（バックアップと紙の組み合わせが合っていない可能性もあります）',
     en: 'Wrong recovery key (the backup and the printout may not be a matching pair)',
   },
+  backupFailed: {
+    ja: (m) => `バックアップを保存できませんでした（保存されていません）: ${m}`,
+    en: (m) => `The backup was NOT saved: ${m}`,
+  },
+  slotRecovery: { ja: '復旧キー', en: 'recovery key' },
+  slotPasskey: { ja: '名称のないパスキー', en: 'unnamed passkey' },
+  slotsLostConfirm: {
+    ja: (n, list) =>
+      `このバックアップには、いまこの端末が持っている解錠経路 ${n} 個が入っていません:\n${list}\n\n` +
+      '取り込むとその鍵は使えなくなります（予備のハードウェアキー等）。続けますか？',
+    en: (n, list) =>
+      `This backup is missing ${n} unlock path(s) you currently have:\n${list}\n\n` +
+      'Importing it will make those keys useless (e.g. a spare hardware key). Continue?',
+  },
+  errDeviceSecretLost: {
+    ja:
+      '<b>この端末の鍵素材が失われています</b>（ブラウザのデータ削除などが原因）。<br>' +
+      'いまのパスキーではこの保管庫を開けません。' +
+      '「バックアップから復元」→「この端末を追加する」または「完全復旧」を実行してください（復旧キーが必要です）。',
+    en:
+      "<b>This device's key material is gone</b> (browser data was likely cleared).<br>" +
+      'Your current passkey cannot open this vault. Use "Restore from backup" → ' +
+      '"Add this device" or "Full recovery" (you will need your recovery key).',
+  },
   errConflict: {
     ja: (a, b) =>
       `<b>別の画面がこの保管庫を更新しました</b>（読み込んだ版 ${a} / 現在 ${b}）。` +

@@ -35,6 +35,27 @@ export function importAny(raw, password, now) {
     // Bitwarden の CSV は列が既知なので専用処理の方が正確（fields の型など）
     const parsed = parseExport(raw);
     const r = toVaultItems(parsed, now);
+
+    // ★ 汎用CSV側にある「黙って0件成功にしない」保護を、この分岐も通す。
+    //   detectFormat は login_uri / login_username / login_password の
+    //   **どれか1つ**でヘッダを Bitwarden CSV と判定するので、
+    //   例えば login_password 列が無いファイルもここに来る。
+    //   その場合「0件」や「パスワードが空の項目」を成功として返し、
+    //   利用者は取り込めたと思ってエクスポートを消してしまう。
+    if (!r.items.length) {
+      throw new BitwardenImportError(
+        '取り込める行がありませんでした（ヘッダ行だけの可能性があります）',
+        'empty',
+      );
+    }
+    const hasSecret = r.items.some((it) => (it.password ?? '') !== '' || (it.totp ?? '') !== '');
+    if (!hasSecret) {
+      throw new BitwardenImportError(
+        'この CSV にはパスワードが1件も入っていませんでした。' +
+          'エクスポートし直すか、パスワード保護つき JSON を使ってください。',
+        'no_password_column',
+      );
+    }
     return { ...r, source: 'Bitwarden CSV', encrypted: false };
   }
 

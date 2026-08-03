@@ -154,6 +154,27 @@ export async function getDeviceId() {
 }
 
 /**
+ * 壊れた端末秘密を捨てて、次回に作り直させる。
+ *
+ * ★ これが無いと DeviceSecretLostError が **行き止まり**になる。
+ *   包む鍵（IndexedDB）だけが消えると decrypt が永久に失敗し、
+ *   getDeviceSecret() を呼ぶ全経路——解錠だけでなく
+ *   **復旧・端末追加・新規作成まで**——が同じ例外で死ぬ。
+ *   エラー文が「復旧キーで登録し直してください」と案内しているのに、
+ *   その復旧経路自体が同じ例外を投げていた（監査で検出）。
+ *
+ *   新しいスロットを作る流れ（新規作成／端末追加／復旧）では、
+ *   端末秘密が新品でも困らない。だからそこでだけ捨てて作り直す。
+ *   既存スロットを開く unlock() では捨ててはいけない（本当に必要な鍵なので）。
+ */
+export async function resetDeviceSecret() {
+  await chrome.storage.local.remove([SECRET_STORAGE_KEY]);
+  const db = await idb();
+  await tx(db, 'readwrite', (s) => s.delete(KEY_ID));
+  db.close();
+}
+
+/**
  * この端末をこの保管庫から切り離す。
  * 端末秘密を消すと、この端末のスロットは二度と開けなくなる（意図した動作）。
  */

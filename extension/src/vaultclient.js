@@ -49,7 +49,7 @@ import { decodeRecoveryKey, encodeRecoveryKey, recoveryKitText } from '../../cor
 import { buildArchive, parseArchive, archiveFilename, ArchiveError } from '../../core/src/archive.js';
 import { toB64url, fromB64url, clean, randomBytes } from '../../core/src/bytes.js';
 import { createPasskeyWithPrf, assertWithPrf, selfTest, rpId, PasskeyError } from './passkey.js';
-import { getDeviceSecret, getDeviceId } from './device.js';
+import { getDeviceSecret, getDeviceId, resetDeviceSecret } from './device.js';
 import * as store from './localstore.js';
 import * as session from './session.js';
 
@@ -57,6 +57,28 @@ export { PasskeyError, RollbackError, SignatureError, ArchiveError, selfTest, rp
 export { newItem };
 
 const now = () => Math.floor(Date.now() / 1000);
+
+/**
+ * **新しいスロットを作る流れ専用**の端末秘密取得。
+ *
+ * ★ 端末秘密は IndexedDB（包む鍵）と storage.local（暗号文）に分かれて置かれ、
+ *   ブラウザのデータ削除は片方だけ消すことがある。そうなると decrypt が永久に失敗し、
+ *   getDeviceSecret() を呼ぶ全経路が死ぬ——**復旧経路も含めて**。
+ *   「復旧キーで登録し直してください」と案内しながら、その復旧が同じ例外で
+ *   落ちる行き止まりになっていた（監査で検出）。
+ *   ここ（新規作成・端末追加・復旧）はどうせ新しいスロットを作るので、
+ *   壊れた残骸を捨てて作り直してよい。
+ *   既存スロットを開く unlock() では絶対に使わないこと。
+ */
+async function deviceSecretForNewSlot() {
+  try {
+    return await getDeviceSecret();
+  } catch (e) {
+    if (e?.code !== 'device_secret_lost') throw e;
+    await resetDeviceSecret();
+    return await getDeviceSecret();
+  }
+}
 
 /** この端末に保管庫があるか（無ければ「新規作成」か「バックアップから復元」しかない） */
 export async function hasAccount() {
@@ -80,7 +102,7 @@ export async function register(label = 'vault', lang = 'ja') {
   const { credentialId, prf } = await createPasskeyWithPrf(accountIdBytes, label);
 
   // ② 端末秘密を用意して封筒を作る
-  const deviceSecret = await getDeviceSecret();
+  const deviceSecret = await deviceSecretForNewSlot();
   const deviceId = await getDeviceId();
   const created = createAccount({
     accountId: accountIdBytes,
@@ -325,14 +347,32 @@ export async function importBackup(text, force = false) {
   const seen = state.lastSeen;
   const older = !!seen && (incEpoch < seen.keyEpoch || (incEpoch === seen.keyEpoch && incSeq < seen.seq));
 
-  if (older && !force) {
-    return { applied: false, older: true, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
+  // ★ 「古いか」を seq だけで見ていると、解錠経路の消失を見逃す。
+  //   パスキーの追加（addPasskey / enrollThisDevice）は **seq を進めない**ので、
+  //   その前に取ったバックアップは「古くない」と判定されて素通りし、
+  //   後から足した予備のハードウェアキーのスロットが黙って消える。
+  //   予備の鍵は「主鍵を失った時の保険」なのに、それが消えたことに気付けない。
+  //   → 手元にあって取り込むと失われるスロットも、停止理由として扱う。
+  const slotKey = (s) => (s.type === SLOT_RECOVERY ? `r|${s.kdfSalt}` : `p|${s.credId}|${s.deviceId}`);
+  const incKeys = new Set((inc.keyset.slots ?? []).map(slotKey));
+  const lostSlots = (state.keyset?.slots ?? [])
+    .filter((s) => !incKeys.has(slotKey(s)))
+    .map((s) => ({ type: s.type, label: s.deviceLabel ?? null }));
+
+  if ((older || lostSlots.length > 0) && !force) {
+    return {
+      applied: false,
+      older,
+      lostSlots,
+      incoming: { seq: incSeq, keyEpoch: incEpoch },
+      current: seen,
+    };
   }
 
   await store.saveState({ keyset: inc.keyset, vault: inc.vault, markDirty: false });
   if (inc.vault) await store.noteSeen(inc.vault.seq, inc.vault.keyEpoch);
   await session.lock(); // 取り込んだら必ずロックし直す（古い鍵を持ち越さない）
-  return { applied: true, older, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
+  return { applied: true, older, lostSlots, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
 }
 
 // ---------------------------------------------------------------------------
@@ -346,7 +386,7 @@ export async function addPasskey(label = 'passkey') {
   const exclude = [...new Set(s.keyset.slots.filter((x) => x.type === SLOT_PASSKEY).map((x) => x.credId))];
   const { credentialId, prf } = await createPasskeyWithPrf(s.accountId, label, exclude);
 
-  const deviceSecret = await getDeviceSecret();
+  const deviceSecret = await deviceSecretForNewSlot();
   const deviceId = await getDeviceId();
   const slot = addPasskeySlot({
     vrk: s.vrk,
@@ -391,11 +431,35 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device') {
 
   const { seed: signSeed, publicKey: signPub } = unwrapSignSeed(accountId, vrk, keyset);
 
-  // パスキーを作って、この端末の封筒を足す
-  const exclude = [...new Set(keyset.slots.filter((x) => x.type === SLOT_PASSKEY).map((x) => x.credId))];
-  const { credentialId, prf } = await createPasskeyWithPrf(accountId, label, exclude);
-  const deviceSecret = await getDeviceSecret();
+  // この端末の封筒を足す。
+  //
+  // ★ まず「既にあるパスキーをこの端末で出せるか」を試す。
+  //   これが本命の経路で、UI が案内している「同期パスキーを別のPCで初めて使う」
+  //   ケースそのもの。以前は既存 credential を excludeCredentials に入れて
+  //   **新規作成しかしていなかった**ため、同期パスキーを持つ提供者
+  //   （Google パスワード マネージャー等）が InvalidStateError で拒否し、
+  //   案内どおりに操作した利用者が必ず詰まっていた（監査で検出）。
+  //   スロットは (credId, deviceId) で分かれるので、同じ credential でも
+  //   別端末なら別スロットになる＝再利用して問題ない。
+  const existing = [...new Set(keyset.slots.filter((x) => x.type === SLOT_PASSKEY).map((x) => x.credId))];
+  let credentialId;
+  let prf;
+  try {
+    ({ credentialId, prf } = await assertWithPrf(existing));
+  } catch (e) {
+    if (!(e instanceof PasskeyError)) throw e;
+    // この端末には既存のパスキーが無い（別ブランドの認証器など）。新しく作る。
+    ({ credentialId, prf } = await createPasskeyWithPrf(accountId, label, existing));
+  }
+
+  const deviceSecret = await deviceSecretForNewSlot();
   const deviceId = await getDeviceId();
+
+  // 同じ (credential, 端末) の重複スロットを作らない
+  if (keyset.slots.some((x) => x.type === SLOT_PASSKEY && x.credId === credentialId && x.deviceId === deviceId)) {
+    clean(prf, recoveryKey);
+    throw new Error('この端末とこのパスキーの組み合わせは既に登録されています');
+  }
   const slot = addPasskeySlot({
     vrk,
     accountId,
@@ -597,7 +661,7 @@ async function recoverFrom({ accountIdB64, keyset: srcKeyset, vault: srcVault, r
 
   // ③ 新しいパスキーを作る（PRF が取れなければ何も保存しない）
   const { credentialId, prf } = await createPasskeyWithPrf(accountId, label);
-  const deviceSecret = await getDeviceSecret();
+  const deviceSecret = await deviceSecretForNewSlot();
   const deviceId = await getDeviceId();
 
   // ④ 「古い鍵を全部落とす」と「新しい鍵を足す」を1回の rotateVrk にまとめる。

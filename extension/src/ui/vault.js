@@ -65,6 +65,8 @@ async function guard(label, fn) {
       banner(t('errSignature'), 'err');
     } else if (e instanceof vc.PasskeyError || e instanceof ArchiveError || e instanceof BitwardenImportError) {
       banner(esc(e.message), 'err');
+    } else if (e?.code === 'device_secret_lost') {
+      banner(t('errDeviceSecretLost'), 'err');
     } else if (e?.message === 'locked') {
       banner(t('errLocked'), 'err');
     } else {
@@ -75,22 +77,67 @@ async function guard(label, fn) {
   }
 }
 
+/**
+ * ファイルを保存する。**完了するまで解決しない**。
+ *
+ * ★ 以前は `<a download>` をクリックして即「保存した」ことにしていた。
+ *   それは事実ではない:
+ *     - 「保存先を毎回確認する」設定なら Save-As が出る。利用者が取り消せば1バイトも書かれない
+ *     - USBメモリまで辿るのに 10 秒を超えると、以前は blob URL を先に revoke していたので
+ *       ダウンロードが失敗していた
+ *   それでも「バックアップ済み」の緑バナーが出ていた。
+ *   この製品では **バックアップファイルが保管庫の本体**なので、
+ *   ここで嘘をつくと安全指標そのものが逆効果になる。
+ *   chrome.downloads で実際に complete を待つ。
+ */
 function download(filename, text, mime = 'application/json') {
-  const blob = new Blob([text], { type: mime });
-  const url = URL.createObjectURL(blob);
-  const a = document.createElement('a');
-  a.href = url;
-  a.download = filename;
-  document.body.append(a);
-  a.click();
-  a.remove();
-  setTimeout(() => URL.revokeObjectURL(url), 10_000);
+  const url = URL.createObjectURL(new Blob([text], { type: mime }));
+  return new Promise((resolve, reject) => {
+    chrome.downloads.download({ url, filename, saveAs: true }, (id) => {
+      if (chrome.runtime.lastError || id === undefined) {
+        URL.revokeObjectURL(url);
+        reject(new Error(chrome.runtime.lastError?.message ?? 'download did not start'));
+        return;
+      }
+      const done = (ok, msg) => {
+        chrome.downloads.onChanged.removeListener(onChanged);
+        URL.revokeObjectURL(url);
+        ok ? resolve() : reject(new Error(msg));
+      };
+      const onChanged = (d) => {
+        if (d.id !== id || !d.state) return;
+        if (d.state.current === 'complete') done(true);
+        else if (d.state.current === 'interrupted') done(false, 'download was cancelled or interrupted');
+      };
+      chrome.downloads.onChanged.addListener(onChanged);
+    });
+  });
 }
+
+/**
+ * 復旧キットを表示している間だけ立つ。
+ *
+ * ★ この製品で最悪の事故を防ぐためのフラグ。
+ *   復旧キーは「いま画面に出ている1回きり」で、メモリにもストレージにも残らない。
+ *   利用者はそれを紙に書き写す（58文字＝5分の自動ロックを普通に超える）。
+ *   自動ロックがこの最中に走ると wipeLocalState() が唯一の控えを消し、
+ *   **新しい鍵はこの世から消える**。保管庫は当面パスキーで開くので誰も気付かず、
+ *   パスキーを失った日に「復旧できない」ことが初めて分かる。
+ *   → 表示中はセッションを延命し、この dialog だけは wipe の対象から外す。
+ */
+let kitOpen = false;
+let kitKeepAlive = null;
 
 /**
  * ★ ロックしたら「画面から消す」まで含めてロックである。
  *   自動ロック後に席を離れる、というまさに想定している状況で
  *   タブに平文が残っていては意味がない。
+ *
+ * ただし例外が2つある:
+ *   1. 復旧キット表示中は消さない（上記／消すと永久に復元不能になる）
+ *   2. 編集中のダイアログは閉じるが、**入力内容は消さない**
+ *      （長いメモを書いている最中に無言で全部消えるのは、
+ *        守るべきものを守るどころか利用者の作業を破壊しているだけ）
  */
 function wipeLocalState() {
   items.length = 0;
@@ -102,22 +149,47 @@ function wipeLocalState() {
     const el = $(id);
     if (el) el.innerHTML = '';
   }
-  for (const id of ['filter', 'it-pass', 'it-user', 'it-notes', 'it-totp', 'rec-key', 'imp-pass']) {
+  for (const id of ['filter', 'rec-key', 'imp-pass']) {
     const el = $(id);
     if (el) el.value = '';
   }
-  $('kit-text').textContent = '';
-  for (const d of document.querySelectorAll('dialog')) if (d.open) d.close();
+  if (!kitOpen) $('kit-text').textContent = '';
+  for (const d of document.querySelectorAll('dialog')) {
+    if (!d.open) continue;
+    if (kitOpen && d.id === 'dlg-kit') continue; // 唯一の復旧キーを閉じない
+    d.close();
+  }
 }
 
 chrome.storage.session.onChanged.addListener((changes) => {
   if (!('unlocked' in changes)) return;
   if (changes.unlocked.newValue === undefined) {
     wipeLocalState();
-    show('s-locked');
-    banner(t('autoLocked'), 'warn');
+    if (!kitOpen) {
+      show('s-locked');
+      banner(t('autoLocked'), 'warn');
+    }
   }
 });
+
+/**
+ * 利用者が触っている間は自動ロックの時計を戻す。
+ *
+ * ★ これが無いと、時計は「解錠した瞬間」から数え始めて、
+ *   何をしていても5分で切れる。長いメモを書いている最中に
+ *   無言で消えるのは正当な使い方を壊しているだけ。
+ *   書き込みは 30 秒に1回までに絞る（storage への書き込み頻度を上げない）。
+ */
+let lastTouch = 0;
+function touchNow() {
+  const now = Date.now();
+  if (now - lastTouch < 30_000) return;
+  lastTouch = now;
+  session.touch().catch(() => {});
+}
+for (const ev of ['pointerdown', 'keydown']) {
+  document.addEventListener(ev, touchNow, { capture: true, passive: true });
+}
 
 // ---------------------------------------------------------------------------
 // 言語
@@ -151,7 +223,7 @@ async function renderBackupWarning() {
 
 async function doBackup() {
   const { text, filename, seq } = await vc.makeBackup();
-  download(filename, text);
+  await download(filename, text);
   await vc.noteBackupSaved(seq);
   await renderBackupWarning();
   return filename;
@@ -296,13 +368,44 @@ $('it-del').addEventListener('click', () =>
 
 function showKit(kitText, archive) {
   return new Promise((resolve) => {
+    const dlg = $('dlg-kit');
     $('kit-text').textContent = kitText;
     $('kit-ack').checked = false;
     $('kit-close').disabled = true;
-    $('dlg-kit').showModal();
-    $('kit-ack').onchange = () => { $('kit-close').disabled = !$('kit-ack').checked; };
+    $('kit-backup').textContent = t('kitSaveBackup');
+
+    kitOpen = true;
+    // 表示中は自動ロックさせない。紙に書き写す時間は5分を普通に超える。
+    kitKeepAlive = setInterval(() => session.touch().catch(() => {}), 60_000);
+    session.touch().catch(() => {});
+
+    // ★ Escape で閉じさせない。
+    //   <dialog> は既定で Escape に反応するので、「両方保管した」の確認を
+    //   素通りして唯一の復旧キーを消せてしまう。
+    const onCancel = (e) => e.preventDefault();
+    dlg.addEventListener('cancel', onCancel);
 
     let printWin = null;
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      kitOpen = false;
+      if (kitKeepAlive) { clearInterval(kitKeepAlive); kitKeepAlive = null; }
+      dlg.removeEventListener('cancel', onCancel);
+      $('kit-text').textContent = '';
+      kitText = '';
+      if (printWin && !printWin.closed) { try { printWin.close(); } catch { /* 手で閉じた場合 */ } }
+      resolve();
+    };
+    // ★ どんな理由で閉じても必ず promise を解決する。
+    //   解決しないと guard() の await が戻らず、finally の busy(false) が走らないので
+    //   画面のボタンが全部無効のまま固まる（実際にそうなっていた）。
+    dlg.addEventListener('close', finish, { once: true });
+
+    dlg.showModal();
+    $('kit-ack').onchange = () => { $('kit-close').disabled = !$('kit-ack').checked; };
+
     $('kit-print').onclick = () => {
       printWin = window.open('', '_blank', 'width=700,height=800');
       if (!printWin) { alert(t('kitPopupBlocked')); return; }
@@ -312,27 +415,26 @@ function showKit(kitText, archive) {
     };
 
     $('kit-backup').onclick = async () => {
+      $('kit-backup').disabled = true;
       try {
         if (archive) {
-          download(archive.filename, archive.text);
+          await download(archive.filename, archive.text);
           await vc.noteBackupSaved(archive.seq ?? null);
+          await renderBackupWarning();
         } else {
           await doBackup();
         }
         $('kit-backup').textContent = t('kitSavedBackup');
       } catch (e) {
-        alert(String(e?.message ?? e));
+        // ★ 保存できていないのに「保存した」と出さない
+        alert(t('backupFailed', String(e?.message ?? e)));
+        $('kit-backup').textContent = t('kitSaveBackup');
+      } finally {
+        $('kit-backup').disabled = false;
       }
     };
 
-    $('kit-close').onclick = () => {
-      // 「一度だけ表示」を本当に一度だけにする
-      $('kit-text').textContent = '';
-      kitText = '';
-      if (printWin && !printWin.closed) { try { printWin.close(); } catch { /* 手で閉じた場合 */ } }
-      $('dlg-kit').close();
-      resolve();
-    };
+    $('kit-close').onclick = () => dlg.close(); // close ハンドラが後始末する
   });
 }
 
@@ -464,7 +566,13 @@ $('rec-go').addEventListener('click', () =>
     if (restoreMode === 'enroll') {
       const res = await vc.importBackup(restoreArchiveText, false);
       if (!res.applied) {
-        if (!confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
+        if (res.older && !confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
+        if (res.lostSlots?.length) {
+          const list = res.lostSlots
+            .map((s) => '- ' + (s.type === 'recovery' ? t('slotRecovery') : (s.label || t('slotPasskey'))))
+            .join('\n');
+          if (!confirm(t('slotsLostConfirm', res.lostSlots.length, list))) return;
+        }
         await vc.importBackup(restoreArchiveText, true);
       }
       const r = await vc.enrollThisDevice(key, $('reg-label').value.trim() || 'this device');
@@ -550,8 +658,8 @@ $('btn-plainexport').addEventListener('click', () =>
     if (!confirm(t('confirmPlainExport'))) return;
     const ts = Math.floor(Date.now() / 1000);
     const stamp = new Date().toISOString().slice(0, 10).replace(/-/g, '');
-    download(`yourvault-PLAINTEXT-${stamp}.json`, buildPlaintextExport(items, meta, ts));
-    download(`yourvault-PLAINTEXT-${stamp}.csv`, buildPlaintextCsv(items), 'text/csv');
+    await download(`yourvault-PLAINTEXT-${stamp}.json`, buildPlaintextExport(items, meta, ts));
+    await download(`yourvault-PLAINTEXT-${stamp}.csv`, buildPlaintextCsv(items), 'text/csv');
     banner(t('plainExported'), 'err');
   }),
 );

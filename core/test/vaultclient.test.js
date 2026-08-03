@@ -18,7 +18,7 @@ installFakeEnv();
 const store = await import('../../extension/src/localstore.js');
 const vc = await import('../../extension/src/vaultclient.js');
 const session = await import('../../extension/src/session.js');
-const { createAccount } = await import('../src/envelope.js');
+const { createAccount, addPasskeySlot } = await import('../src/envelope.js');
 const { sealVault, newItem, unwrapSignSeed } = await import('../src/vault.js');
 const { randomBytes, toB64url } = await import('../src/bytes.js');
 const { buildArchive } = await import('../src/archive.js');
@@ -180,6 +180,50 @@ test('別アカウントのバックアップは取り込まない', async () =>
     () => vc.importBackup(archive, false),
     (e) => e.code === 'other_account',
   );
+});
+
+test('★ 取り込みで解錠経路が消える場合は、seq が同じでも止める', async () => {
+  // パスキーの追加は seq を進めないので、seq 比較だけでは
+  // 「後から足した予備の鍵が消える」ことを検出できなかった（監査で検出）。
+  resetDevice();
+  const s = await seed([newItem({ name: 'A', password: 'p' })]);
+  const archiveBefore = buildArchive({
+    accountId: s.acc.keyset.accountId,
+    keyset: s.acc.keyset,
+    vault: s.vault,
+    createdAt: now(),
+  });
+
+  // 予備のハードウェアキーを足す（seq は動かない）
+  const extra = addPasskeySlot({
+    vrk: s.acc.secrets.vrk,
+    accountId: s.acc.secrets.accountId,
+    keyEpoch: s.acc.keyset.keyEpoch,
+    prfOutput: randomBytes(32),
+    deviceSecret: randomBytes(32),
+    credId: toB64url(randomBytes(32)),
+    deviceId: toB64url(randomBytes(16)),
+    deviceLabel: 'spare YubiKey',
+    now: now(),
+  });
+  const withExtra = { ...s.acc.keyset, slots: [...s.acc.keyset.slots, extra] };
+  await store.saveState({ keyset: withExtra, vault: s.vault });
+
+  // 追加前のバックアップを取り込もうとする
+  const res = await vc.importBackup(archiveBefore, false);
+  assert.equal(res.applied, false, '予備の鍵が消えるのに適用されてしまっている');
+  assert.equal(res.older, false, 'seq は同じなので older ではない');
+  assert.equal(res.lostSlots.length, 1);
+  assert.equal(res.lostSlots[0].label, 'spare YubiKey');
+
+  // 現在の keyset は無傷
+  const st = await store.loadState();
+  assert.equal(st.keyset.slots.length, 3);
+
+  // 明示的に force すれば取り込める（利用者が選んだ場合）
+  const forced = await vc.importBackup(archiveBefore, true);
+  assert.equal(forced.applied, true);
+  assert.equal((await store.loadState()).keyset.slots.length, 2);
 });
 
 test('この端末に保管庫があれば、ファイル無しで復旧できると判定する', async () => {

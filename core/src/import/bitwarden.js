@@ -71,9 +71,17 @@ export const KDF_ARGON2ID = 1;
  *   に少し余裕を足した値にする。
  */
 const MIN_PBKDF2_ITERATIONS = 5000;
-const MAX_PBKDF2_ITERATIONS = 10_000_000;
-const MAX_ARGON2_TIME = 32;
-const MAX_ARGON2_MEMORY_MIB = 1024;
+/**
+ * ★ 上限は「Bitwarden が出しうる最大」ではなく
+ *   「**このブラウザで現実的に終わる**最大」で決める。
+ *   純JSの Argon2id は 64MiB/t=3 で約4秒かかる。
+ *   仕様上の最大（1024MiB / t=10）をそのまま許すと、悪意あるファイル1つで
+ *   解錠中のタブが1時間以上固まり 1GiB を確保する＝実質的な破壊行為になる。
+ *   Bitwarden の既定は 64MiB / t=3 / p=4 なので、通常の書き出しは余裕で通る。
+ */
+const MAX_PBKDF2_ITERATIONS = 2_000_000; // Bitwarden の上限と同じ
+const MAX_ARGON2_TIME = 10; // Bitwarden の上限と同じ
+const MAX_ARGON2_MEMORY_MIB = 256; // 純JS で現実的に終わる範囲
 const MAX_ARGON2_PARALLELISM = 16;
 
 // ---------------------------------------------------------------------------
@@ -91,6 +99,12 @@ function stretchKey(prk) {
  * @returns {Uint8Array} 64B
  */
 export function deriveExportKey(password, doc) {
+  // ★ salt が文字列でないと u8() が生の TypeError を投げ、
+  //   UI には内部エラーがそのまま出る。悪意あるファイルでも
+  //   「壊れたファイル」として扱えるよう、型で先に弾く。
+  if (typeof doc.salt !== 'string' || doc.salt.length === 0 || doc.salt.length > 4096) {
+    throw new BitwardenImportError('salt が不正です', 'invalid');
+  }
   const pw = u8(password);
   const salt = u8(doc.salt); // ★ base64 デコードしない
   const kdfType = doc.kdfType ?? KDF_PBKDF2;
@@ -569,13 +583,25 @@ export function parseCsv(text) {
   if (!rows.length) return [];
 
   const header = rows[0].map((h) => h.trim());
+
+  // ★ 同名の列があると、後ろの列が前の列を上書きして中身が消える。
+  //   実際に危険なのは「末尾に空の重複列がある」場合で、
+  //   password が空文字で上書きされたまま「取り込み成功」と表示される。
+  //   利用者はエクスポートを消してしまう。黙って壊さず、名前を分けて全部残す。
+  const seen = new Map();
+  const keys = header.map((h) => {
+    const n = (seen.get(h) ?? 0) + 1;
+    seen.set(h, n);
+    return n === 1 ? h : `${h}#${n}`;
+  });
+
   return rows
     .slice(1)
     .filter((r) => r.some((v) => v !== ''))
     .map((r) => {
       const o = {};
-      header.forEach((h, idx) => {
-        o[h] = r[idx] ?? '';
+      keys.forEach((k, idx) => {
+        o[k] = r[idx] ?? '';
       });
       return o;
     });

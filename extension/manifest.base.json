@@ -6,6 +6,7 @@
   "minimum_chrome_version": "147",
   "permissions": [
     "storage",
+    "downloads",
     "alarms",
     "scripting",
     "activeTab"

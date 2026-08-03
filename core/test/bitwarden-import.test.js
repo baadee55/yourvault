@@ -317,6 +317,34 @@ test('KDF: 上限を超えるパラメータは拒否する（悪意あるファ
   );
 });
 
+test('★ 悪意あるファイルでタブを固められない上限になっている', () => {
+  // 仕様上の最大（1024MiB / t=10）をそのまま許すと、純JS の Argon2id では
+  // 1時間以上かかり 1GiB を確保する＝ファイル1つで解錠中のタブを潰せる。
+  assert.throws(
+    () => deriveExportKey('pw', { salt: 'x', kdfType: 1, kdfIterations: 3, kdfMemory: 1024, kdfParallelism: 1 }),
+    (e) => e.code === 'bad_kdf',
+    'メモリ 1GiB が通ってしまう',
+  );
+  assert.throws(
+    () => deriveExportKey('pw', { salt: 'x', kdfType: 0, kdfIterations: 9_000_000 }),
+    (e) => e.code === 'bad_kdf',
+  );
+  // Bitwarden の既定（64MiB / t=3 / p=4）は当然通る
+  assert.doesNotThrow(() =>
+    deriveExportKey('pw', { salt: 'AAAAAAAAAAAAAAAAAAAAAA==', kdfType: 1, kdfIterations: 3, kdfMemory: 64, kdfParallelism: 4 }),
+  );
+});
+
+test('★ salt が文字列でない不正ファイルも BitwardenImportError になる', () => {
+  for (const bad of [{ salt: 123 }, { salt: null }, { salt: {} }, { salt: [] }, { salt: '' }]) {
+    assert.throws(
+      () => deriveExportKey('pw', { kdfType: 0, kdfIterations: 600000, ...bad }),
+      (e) => e instanceof BitwardenImportError,
+      `salt=${JSON.stringify(bad.salt)} で内部エラーが漏れている`,
+    );
+  }
+});
+
 test('CSV: 引用符が閉じていなければエラーにする（黙って切り捨てない）', () => {
   const csv = [
     'folder,favorite,type,name,notes,fields,reprompt,login_uri,login_username,login_password,login_totp',

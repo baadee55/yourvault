@@ -13,7 +13,7 @@ Chrome / Edge extension only. Everything runs locally.
 
 This is an **experimental project by one developer**. It has **not been audited by anyone**.
 
-- The cryptographic core has 135 tests, including the full recovery path.
+- The cryptographic core has 140 tests, including the full recovery path.
 - The end-to-end recovery flow **has been verified once on real hardware** (one PC, one authenticator).
 - It has **not** been tested across multiple devices, multiple authenticator vendors, or over time.
 - No third party has reviewed the design or the code.
@@ -67,8 +67,10 @@ is not, and neither is anyone else's.
 - **One cipher suite, no legacy modes.** Downgrade attacks have nothing to target.
 - **Every ciphertext is bound to its position** via AEAD associated data
   (account, item, version, key epoch), so cut-and-paste and field-swapping fail.
-- **The whole vault is one opaque blob padded to 64 KiB steps** — a backup file does
-  not reveal how many items you have, or which ones changed.
+- **The whole vault is one opaque blob padded to 64 KiB steps.** A backup file does not
+  reveal *which* items changed, and it hides the exact item count — measured, 0 to ~60
+  items all produce byte-identical file sizes. It does still leak a coarse size band
+  (crossing 64 KiB is visible), because no padding scheme can hide unbounded size.
 - **Rollback detection.** Monotonic counters plus a hybrid signature; an older vault is
   refused *before* any key touches it.
 - **Two factors, not one.** FIDO's Credential Exchange Format exports `hmac-secret`
@@ -107,7 +109,7 @@ cd yourvault
 npm install
 node scripts/fix-extension-id.mjs   # generates your own extension key (offline, no Google account)
 npm run build
-npm test                            # 135 tests
+npm test                            # 140 tests
 ```
 
 Then `chrome://extensions` → enable Developer mode → **Load unpacked** → select the `extension/` folder.
@@ -176,7 +178,7 @@ core/            Crypto core — pure JS, no DOM, runs in Node and the browser
   src/vault.js     vault model, rollback detection
   src/archive.js   backup / export format
   src/import/      Bitwarden + generic CSV importers
-  test/            135 tests
+  test/            140 tests
 extension/       Chrome MV3 extension (the only client)
 scripts/         build + extension-ID pinning
 ```

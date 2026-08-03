@@ -92,7 +92,7 @@ test('manifest が参照するファイルが実在する', async () => {
 });
 
 test('権限は必要最小限のまま（増えたら気付けるように固定する）', () => {
-  assert.deepEqual([...(manifest.permissions ?? [])].sort(), ['activeTab', 'alarms', 'scripting', 'storage']);
+  assert.deepEqual([...(manifest.permissions ?? [])].sort(), ['activeTab', 'alarms', 'downloads', 'scripting', 'storage']);
   // サーバレスなのでホスト権限は持たない
   assert.equal(manifest.host_permissions, undefined, 'サーバレス設計では host_permissions は不要です');
 });
