@@ -38,9 +38,13 @@
  *    しており、認証器の能力を何も表していない。
  *    → 実際に評価してみるしかない。取れなければ登録を中止する（黙って劣化させない）。
  *
- * 5. **userVerification は常に 'required'**
+ * 5. **userVerification は常に 'required'。そして結果を必ず読む**
  *    CTAP2 は uv の有無で CredRandom（PRF の元）が別物になる。
  *    一度でも uv=0 のセレモニーを通すと、静かに別の鍵が導出されて復号できなくなる。
+ *    ★ `userVerification:'required'` は **クライアントへの要求であって事実ではない**。
+ *      authenticatorData の UV ビットを `assertUserVerified()` で実測する。
+ *      これが無いと、UV と非UV を区別しない第三者パスワード管理アプリでは
+ *      本人確認なしに開けてしまう（kdf.js の info にある `|uv1` も嘘になる）。
  *
  * 6. **PRF 出力の型は信用しない**
  *    仕様上は ArrayBuffer だが、1Password の拡張（8.12.22 以前）は素の Array を返す。
@@ -252,6 +256,40 @@ function extractPrf(cred) {
 }
 
 /**
+ * authenticatorData の UV ビット（flags のビット2）を実際に見る。
+ *
+ * ★ `userVerification: 'required'` は **クライアントへの要求であって事実ではない**。
+ *   要求したまま結果を読まないと、この設計が前提にしている
+ *   「認証器と UV が無ければ PRF は出てこない」の後半が確かめられていないことになる。
+ *   CTAP2 の認証器なら uv の有無で CredRandom が変わるので実害は「開かない」で済むが、
+ *   UV と非UV を区別しない第三者パスワード管理アプリでは、その提供者が解錠済みなら
+ *   **生体認証もPINも無しに開いてしまう**（監査で検出）。
+ *   kdf.js の info に焼いてある `|uv1` は、この検査があって初めて事実になる。
+ *
+ * @param {ArrayBuffer|null|undefined} authData
+ * @returns {boolean|null} 判定できなければ null（＝古い実装等。呼び出し側で扱いを決める）
+ */
+function uvFromAuthData(authData) {
+  if (!authData) return null;
+  const b = new Uint8Array(authData);
+  if (b.length < 37) return null; // rpIdHash(32) + flags(1) + signCount(4)
+  return (b[32] & 0x04) !== 0;
+}
+
+function assertUserVerified(authData, where) {
+  const uv = uvFromAuthData(authData);
+  if (uv === null) return; // 読めない実装は素通し（fail-open。ここで閉じると使えない環境が出る）
+  if (!uv) {
+    throw new PasskeyError(
+      'ユーザー確認（生体認証・PIN）が行われていません。' +
+        'この保管庫は、認証器での本人確認を必須にしています。' +
+        ` / User verification did not happen (${where}).`,
+      'uv_not_performed',
+    );
+  }
+}
+
+/**
  * 新しいパスキーを作り、その PRF 出力も取る。
  *
  * ★ 2段階になることがある。
@@ -278,6 +316,7 @@ export async function createPasskeyWithPrf(userIdBytes, label, excludeIds = []) 
     throw new PasskeyError(`パスキーの作成に失敗しました: ${e.message}`, 'create_failed');
   }
   if (!cred) throw new PasskeyError('パスキーが作成されませんでした', 'create_failed');
+  assertUserVerified(cred.response?.getAuthenticatorData?.(), 'registration');
 
   let prf = extractPrf(cred);
   let twoCeremonies = false;
@@ -295,6 +334,7 @@ export async function createPasskeyWithPrf(userIdBytes, label, excludeIds = []) 
         extensions: { prf: { eval: { first: PRF_SALT_V1 } } },
       },
     });
+    if (assertion) assertUserVerified(assertion.response?.authenticatorData, 'assertion after create');
     prf = assertion ? extractPrf(assertion) : null;
   }
 
@@ -342,6 +382,7 @@ export async function assertWithPrf(allowIds) {
     throw new PasskeyError(`パスキーの提示に失敗しました: ${e.message}`, 'get_failed');
   }
   if (!assertion) throw new PasskeyError('パスキーが提示されませんでした', 'get_failed');
+  assertUserVerified(assertion.response?.authenticatorData, 'assertion');
 
   const prf = extractPrf(assertion);
   if (!prf) {

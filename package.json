@@ -5,8 +5,7 @@
   "type": "module",
   "description": "Post-quantum, passkey-only, end-to-end encrypted password vault",
   "scripts": {
-    "test": "node --test \"core/test/*.test.js\"",
-    "test:php": "php server/test/webauthn_test.php && php server/test/store_test.php",
+    "test": "node --test",
     "build": "node scripts/build-extension.mjs"
   },
   "dependencies": {

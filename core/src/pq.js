@@ -33,7 +33,7 @@
 import { ml_kem768_x25519 } from '@noble/post-quantum/hybrid.js';
 import { ml_dsa65 } from '@noble/post-quantum/ml-dsa.js';
 import { ed25519 } from '@noble/curves/ed25519.js';
-import { randomBytes, concatBytes, u32be, readU32be } from './bytes.js';
+import { randomBytes, concatBytes, u32be, readU32be, clean } from './bytes.js';
 
 export const KEM = ml_kem768_x25519;
 
@@ -116,6 +116,19 @@ export function signKeygen(seed) {
   };
 }
 
+/**
+ * signKeygen が返した秘密鍵を消す。
+ *
+ * ★ 地雷: `ed25519.keygen(seed.subarray(0,32))` が返す secretKey は
+ *   **呼び出し側の seed と同じバッファを指している**（実測: `secretKey.buffer === seed.buffer`）。
+ *   つまり `clean(kp._ed.secretKey)` は署名シードの先頭32バイトを破壊し、
+ *   次の sealVault が壊れる。**Ed25519 側は触ってはいけない。**
+ *   ML-DSA-65 の secretKey は 4032B の独立バッファなので、こちらだけ消す。
+ */
+export function cleanSignKeys(kp) {
+  if (kp?._dsa?.secretKey) clean(kp._dsa.secretKey);
+}
+
 /** 公開鍵バンドルを分解する。 */
 export function splitSignPublicKey(bundle) {
   if (!(bundle instanceof Uint8Array) || bundle.length < 8) throw new Error('pq: bad sign public key');
@@ -139,14 +152,19 @@ export function signHybrid(message, seed) {
   }
   const ed = ed25519.keygen(seed.subarray(0, 32));
   const dsa = ml_dsa65.keygen(seed.subarray(32, 64));
-  const edSig = ed25519.sign(message, ed.secretKey);
-  // hedged 署名（既定）。FIPS 204 は決定的署名をサイドチャネル懸念のある環境で
-  // 使わないよう述べているので、乱数を混ぜる既定のままにする。
-  const dsaSig = ml_dsa65.sign(message, dsa.secretKey);
-  if (edSig.length !== ED25519_SIG_LEN || dsaSig.length !== MLDSA65_SIG_LEN) {
-    throw new Error('pq: unexpected signature length');
+  try {
+    const edSig = ed25519.sign(message, ed.secretKey);
+    // hedged 署名（既定）。FIPS 204 は決定的署名をサイドチャネル懸念のある環境で
+    // 使わないよう述べているので、乱数を混ぜる既定のままにする。
+    const dsaSig = ml_dsa65.sign(message, dsa.secretKey);
+    if (edSig.length !== ED25519_SIG_LEN || dsaSig.length !== MLDSA65_SIG_LEN) {
+      throw new Error('pq: unexpected signature length');
+    }
+    return concatBytes(edSig, dsaSig);
+  } finally {
+    // ML-DSA 側だけ消す（Ed25519 の secretKey は seed と同じバッファ＝消すと壊れる）
+    clean(dsa.secretKey);
   }
-  return concatBytes(edSig, dsaSig);
 }
 
 /**

@@ -56,10 +56,19 @@ export function encodeRecoveryKey(bytes) {
  */
 export function decodeRecoveryKey(text) {
   if (typeof text !== 'string') throw new RecoveryKeyError('recovery key must be a string');
-  let body = text.trim().replace(/\s+/g, '');
-  const upper = body.toUpperCase();
-  if (upper.startsWith(`${RECOVERY_PREFIX}-`)) body = body.slice(RECOVERY_PREFIX.length + 1);
-  else if (upper.startsWith(RECOVERY_PREFIX)) body = body.slice(RECOVERY_PREFIX.length);
+
+  // ★ 紙に「I と 1、O と 0 は自動的に読み替えます」と書いてあるのに、
+  //   その読み替えは本体（Crockford)にしか効いておらず、**プレフィックスには効いていなかった**。
+  //   手で書き写した人が LVI- や LVl- と書くと、中身が完全に正しくても撥ねられる。
+  //   全角で打つ人（日本語IMEの既定）も同じく撥ねられていた。まとめてここで正規化する。
+  let body = text
+    .normalize('NFKC') // 全角 ＬＶ１ → LV1
+    .trim()
+    .replace(/\s+/g, '');
+  const upper = body.toUpperCase().replace(/[IL]/g, '1').replace(/O/g, '0');
+  const canonPrefix = RECOVERY_PREFIX.toUpperCase().replace(/[IL]/g, '1').replace(/O/g, '0');
+  if (upper.startsWith(`${canonPrefix}-`)) body = body.slice(RECOVERY_PREFIX.length + 1);
+  else if (upper.startsWith(canonPrefix)) body = body.slice(RECOVERY_PREFIX.length);
   else throw new RecoveryKeyError(`recovery key must start with ${RECOVERY_PREFIX}`);
 
   let payload;
@@ -68,8 +77,14 @@ export function decodeRecoveryKey(text) {
   } catch (e) {
     throw new RecoveryKeyError(`invalid character in recovery key: ${e.message}`);
   }
+  // ★ 下限だけでなく上限も見る。以前は 36 バイト以上なら何でも通ったので、
+  //   二重貼り付けが「成功」してしまい、利用者には理由が分からなかった。
   if (payload.length < RECOVERY_KEY_LEN + 4) {
     throw new RecoveryKeyError('recovery key is too short');
+  }
+  if (payload.length > RECOVERY_KEY_LEN + 4 + 1) {
+    // +1 は Crockford の端数ビットぶん
+    throw new RecoveryKeyError('recovery key is too long — 余分な文字が混ざっています');
   }
   const key = payload.subarray(0, RECOVERY_KEY_LEN);
   const want = payload.subarray(RECOVERY_KEY_LEN, RECOVERY_KEY_LEN + 4);

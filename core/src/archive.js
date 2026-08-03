@@ -11,8 +11,15 @@
  *     - keyset の各スロットは AEAD 封筒（AAD で accountId / スロット / 世代に束縛）
  *     - vault.blob は VRK 由来鍵で AEAD 済み・64KiB 単位にパディング済み
  *     - signPublicKey は公開鍵
- *   平文で見えるのは「これがこの保管庫のバックアップであること」「accountId(乱数)」
- *   「seq / keyEpoch という数値」「blob のバケット長」だけ。
+ *
+ *   ★ ただし **封筒の外側は読める JSON** で、秘密ではないが個人に紐づく情報が出る。
+ *     ここを「accountId と seq くらい」と書いていたのは誤りだった（監査で検出）:
+ *       - パスキーが何本あるか（スロット数）と、それぞれ **いつ登録したか**(createdAt)
+ *       - 各スロットの **deviceLabel（利用者が打った端末名がそのまま）**
+ *       - credId / deviceId（WebAuthn の credential ID と端末識別子）
+ *       - accountId(乱数) / seq / keyEpoch / blob のバケット長
+ *     つまりクラウドに置いたバックアップは「中身」は守るが「構成」は隠さない。
+ *     端末名に個人情報を入れないよう UI 側で案内すること。
  *
  * ── ★ 追加のパスワードを付けない理由 ────────────────────────────────────
  *   このファイルにパスワードを掛けると、**総当たり可能な低エントロピー秘密**が
@@ -36,6 +43,9 @@
 
 import { sha256 } from '@noble/hashes/sha2.js';
 import { u8, toB64url, bytesToUtf8 } from './bytes.js';
+
+/** seq / keyEpoch の上限。毒された値で保管庫が読み取り専用になるのを防ぐ。 */
+const MAX_SEQ = 2 ** 40;
 
 /**
  * ★ 変更禁止。既に書き出したバックアップファイルの識別子。
@@ -112,20 +122,45 @@ export function parseArchive(text) {
   if (typeof doc.accountId !== 'string' || !doc.keyset || typeof doc.keyset !== 'object') {
     throw new ArchiveError('バックアップの必須項目が欠けています');
   }
+  // ★ accountId は「32バイトの base64url」以外を通さない。
+  //   以前は typeof === 'string' しか見ていなかったため、"../../evil" のような値が
+  //   そのまま archiveFilename() に流れ、書き出しが壊れた（監査で検出）。
+  if (!/^[A-Za-z0-9_-]{43}$/.test(doc.accountId)) {
+    throw new ArchiveError('accountId の形式が不正です');
+  }
   if (doc.keyset.accountId !== doc.accountId) throw new ArchiveError('accountId が一致しません');
+  if (typeof doc.keyset.signPublicKey !== 'string' || !doc.keyset.signPublicKey) {
+    throw new ArchiveError('署名鍵が入っていません。壊れたバックアップの可能性があります');
+  }
+  if (!Number.isSafeInteger(doc.keyset.keyEpoch) || doc.keyset.keyEpoch < 1) {
+    throw new ArchiveError('keyset.keyEpoch が不正です');
+  }
 
   const slots = doc.keyset.slots;
   if (!Array.isArray(slots) || slots.length < 2) {
     throw new ArchiveError('封筒が2つ未満です。壊れたバックアップの可能性があります');
   }
-  if (!slots.some((s) => s && s.type === 'recovery')) {
+  // 要素の形も見る（null が混ざっていると、ずっと後ろで素の TypeError になる）
+  for (const s of slots) {
+    if (!s || typeof s !== 'object') throw new ArchiveError('封筒の形式が不正です');
+    if (s.type !== 'recovery' && s.type !== 'passkey') throw new ArchiveError('封筒の種別が不正です');
+    for (const k of ['kdfSalt', 'encKemSeed', 'check', 'encKemPub', 'kemCt', 'encVrk']) {
+      if (typeof s[k] !== 'string' || !s[k]) throw new ArchiveError(`封筒の ${k} が欠けています`);
+    }
+    if (!Number.isSafeInteger(s.keyEpoch) || s.keyEpoch < 1) throw new ArchiveError('封筒の keyEpoch が不正です');
+  }
+  if (!slots.some((s) => s.type === 'recovery')) {
     throw new ArchiveError('復旧用の封筒がありません。壊れたバックアップの可能性があります');
   }
 
   if (doc.vault !== null && doc.vault !== undefined) {
     const v = doc.vault;
-    if (!Number.isSafeInteger(v.seq) || v.seq < 1) throw new ArchiveError('vault.seq が不正です');
-    if (!Number.isSafeInteger(v.keyEpoch) || v.keyEpoch < 1) throw new ArchiveError('vault.keyEpoch が不正です');
+    // ★ 上限も見る。MAX_SAFE_INTEGER 近傍の seq を書き込まれると、
+    //   その後 save() が seq+1 を作れず保管庫が永久に読み取り専用になる（監査で検出）。
+    if (!Number.isSafeInteger(v.seq) || v.seq < 1 || v.seq > MAX_SEQ) throw new ArchiveError('vault.seq が不正です');
+    if (!Number.isSafeInteger(v.keyEpoch) || v.keyEpoch < 1 || v.keyEpoch > MAX_SEQ) {
+      throw new ArchiveError('vault.keyEpoch が不正です');
+    }
     if (typeof v.blob !== 'string' || typeof v.sig !== 'string') throw new ArchiveError('vault の形式が不正です');
   }
 

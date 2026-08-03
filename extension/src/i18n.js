@@ -382,6 +382,39 @@ const M = {
     ja: (m) => `バックアップを保存できませんでした（保存されていません）: ${m}`,
     en: (m) => `The backup was NOT saved: ${m}`,
   },
+  thisDevice: { ja: 'いま使っている端末', en: 'the device you are using now' },
+  deviceNamePlaceholder: {
+    ja: '例: 自宅PC / 仕事用ノート / YubiKey（個人情報は書かない）',
+    en: 'e.g. Home PC / work laptop / YubiKey (no personal details)',
+  },
+  confirmRevokeSelf: {
+    ja:
+      '⚠️ これは **いまあなたが使っている端末** のパスキーです。\n\n' +
+      '失効させると、この端末からは開けなくなります。\n' +
+      '元に戻すにはバックアップファイルと復旧キーの両方が要ります。\n\n' +
+      '本当に失効させますか？',
+    en:
+      '⚠️ This is the passkey for **the device you are using right now**.\n\n' +
+      'Revoking it means this device can no longer open the vault.\n' +
+      'Getting back in requires both your backup file and your recovery key.\n\n' +
+      'Revoke it anyway?',
+  },
+  enrollRolledBack: {
+    ja: '※ 取り込みは取り消して、元の状態に戻しました。',
+    en: 'The import was rolled back; your previous state has been restored.',
+  },
+  createNewPasskeyConfirm: {
+    ja:
+      'この端末では既存のパスキーを出せませんでした。\n\n' +
+      '新しいパスキーを作りますか？\n' +
+      '（取り消したつもりなら「キャンセル」。セキュリティキーは作れる数に上限があり、' +
+      'WebAuthn には削除する方法がありません）',
+    en:
+      'No existing passkey could be presented on this device.\n\n' +
+      'Create a new passkey?\n' +
+      '(If you meant to cancel, choose Cancel. Security keys hold a limited number of ' +
+      'passkeys and WebAuthn provides no way to delete one.)',
+  },
   slotRecovery: { ja: '復旧キー', en: 'recovery key' },
   slotPasskey: { ja: '名称のないパスキー', en: 'unnamed passkey' },
   slotsLostConfirm: {

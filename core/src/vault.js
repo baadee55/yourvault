@@ -242,8 +242,32 @@ export function openVault({ accountId, vrk, signPublicKey, record, lastSeen }) {
   });
   const parsed = JSON.parse(bytesToUtf8(payload));
   const items = (parsed.items ?? []).map((si) => openItem(accountId, vrk, si, record.keyEpoch));
-  clean(sub.blob, sub.itemWrap, payload);
+  // 5本まとめて消す（以前は blob と itemWrap の2本しか消しておらず、
+  // manifestMac / kemPubWrap / signSeedWrap が生きたまま残っていた）
+  clean(sub.blob, sub.itemWrap, sub.manifestMac, sub.kemPubWrap, sub.signSeedWrap, payload);
   return { meta: parsed.meta ?? {}, items, seq: record.seq, keyEpoch: record.keyEpoch };
+}
+
+/**
+ * VRK 無しで「このレコードがこのアカウントの署名鍵で署名されているか」だけを見る。
+ *
+ * ★ 取り込み（importBackup）が鍵を持たない状態で偽ファイルを弾くために要る。
+ *   以前は取り込みが accountId 文字列と自前のダイジェストしか見ずに
+ *   IndexedDB へコミットしていたため、封筒を全部でたらめにしたファイルでも
+ *   「取り込み成功」になり、手元の保管庫が壊れた（監査で実測）。
+ *   署名鍵はローテーションを越えて不変なので、この検証は鍵無しで成立する。
+ *
+ * @returns {boolean} 検証できたときだけ true（例外は投げない）
+ */
+export function verifyVaultRecord({ accountId, signPublicKey, record }) {
+  try {
+    if (!record || typeof record.blob !== 'string' || typeof record.sig !== 'string') return false;
+    const blob = fromB64url(record.blob);
+    const sig = fromB64url(record.sig);
+    return pq.verifyHybrid(sig, signedMessage(accountId, record.seq, record.keyEpoch, blob), signPublicKey);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -253,7 +277,15 @@ export function openVault({ accountId, vrk, signPublicKey, record, lastSeen }) {
  *   （差し替えられると巻き戻し・改竄の検出が丸ごと無効化される）。
  */
 export function signPublicKeyFromSeed(signSeed) {
-  return pq.signKeygen(signSeed).publicKey;
+  // ★ 公開鍵しか要らないのに、内部では 4032B の ML-DSA 秘密鍵も作られる。
+  //   これは sw.js の decryptItems() から**ページ操作のたびに**呼ばれるので、
+  //   消さないと Service Worker のヒープに署名鍵の複製が積み上がる（監査で検出）。
+  const kp = pq.signKeygen(signSeed);
+  try {
+    return kp.publicKey;
+  } finally {
+    pq.cleanSignKeys(kp);
+  }
 }
 
 /**

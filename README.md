@@ -13,7 +13,7 @@ Chrome / Edge extension only. Everything runs locally.
 
 This is an **experimental project by one developer**. It has **not been audited by anyone**.
 
-- The cryptographic core has 140 tests, including the full recovery path.
+- The cryptographic core has 146 tests, including the full recovery path.
 - The end-to-end recovery flow **has been verified once on real hardware** (one PC, one authenticator).
 - It has **not** been tested across multiple devices, multiple authenticator vendors, or over time.
 - No third party has reviewed the design or the code.
@@ -48,9 +48,15 @@ Vendors are loose with this word, so here is the precise scope:
 | Vault contents at rest | XChaCha20-Poly1305 (256-bit) | ✅ ~128-bit under Grover. No migration needed. |
 | Key derivation | HMAC-SHA-256 (in authenticator) → HKDF-SHA-512 | ✅ Symmetric only. |
 | Recovery kit | 256-bit CSPRNG key | ✅ Symmetric only. |
-| Vault key transport / rotation | **X-Wing (X25519 + ML-KEM-768)**, FIPS 203 | ✅ Hybrid. |
-| Vault manifest signing | **Ed25519 + ML-DSA-65**, FIPS 204 | ✅ Hybrid, both must verify. |
+| Vault key transport / rotation | **X-Wing (X25519 + ML-KEM-768)** — IETF CFRG draft; ML-KEM-768 per FIPS 203 | ✅ Hybrid. |
+| Vault manifest signing | **Ed25519 + ML-DSA-65** — FIPS 186-5 and FIPS 204 | ✅ Hybrid, both must verify. |
 | **Passkey signature (login)** | ES256 / RS256 / EdDSA | ❌ **Not post-quantum.** |
+
+Those spec numbers name the *algorithms*, not a certification. The implementation is
+[@noble](https://github.com/paulmillr/noble-post-quantum) and is **not FIPS-validated** —
+no CMVP certificate stands behind any of it. X-Wing is a CFRG draft, not a FIPS standard;
+FIPS 203 covers ML-KEM on its own. An earlier version of this table said "X-Wing, FIPS 203"
+and "Ed25519 + ML-DSA-65, FIPS 204", which read as a certification claim. It was not one.
 
 That last row is not a choice we made — **no shipping authenticator supports ML-DSA
 passkeys today**. It is also not a confidentiality problem: a signature carries no
@@ -65,19 +71,26 @@ is not, and neither is anyone else's.
 
 - **Nothing to brute force.** No master password anywhere in the system.
 - **One cipher suite, no legacy modes.** Downgrade attacks have nothing to target.
-- **Every ciphertext is bound to its position** via AEAD associated data
-  (account, item, version, key epoch), so cut-and-paste and field-swapping fail.
+- **Every ciphertext carries AEAD associated data** binding it to the account and to its
+  purpose, so cut-and-paste and field-swapping fail. Item ciphertexts additionally bind
+  the item ID, item version and key epoch. (The two KEK-layer envelopes inside an unlock
+  slot deliberately leave the key epoch out, so that rotating the vault key needs no
+  authenticator touch — see the comment block in `core/src/envelope.js`.)
 - **The whole vault is one opaque blob padded to 64 KiB steps.** A backup file does not
-  reveal *which* items changed, and it hides the exact item count — measured, 0 to ~60
-  items all produce byte-identical file sizes. It does still leak a coarse size band
-  (crossing 64 KiB is visible), because no padding scheme can hide unbounded size.
+  reveal *which* items changed, and it hides the exact item count — measured, an empty
+  vault and one holding ~100 ordinary logins produce byte-identical file sizes. It does
+  still leak a coarse size band (crossing a 64 KiB step is visible), because no padding
+  scheme can hide unbounded size, and one very long note can push a small vault into the
+  next step on its own.
 - **Rollback detection.** Monotonic counters plus a hybrid signature; an older vault is
   refused *before* any key touches it.
 - **Two factors, not one.** FIDO's Credential Exchange Format exports `hmac-secret`
   seeds in the clear, so a PRF output is *not* hardware-bound. YOURVAULT mixes in a
   device-local secret, so compromising your passkey provider is not enough.
-- **Revocation actually revokes.** Removing a passkey rotates the vault key and
-  re-encrypts everything — deleting a record alone would be theatre.
+- **Revocation rotates the key, not just a record.** Removing a passkey mints a new vault
+  key and re-encrypts everything; deleting a record alone would be theatre. **Known limit:**
+  this does *not* reliably evict an attacker who already held the vault key — see
+  [Known limitations](#known-limitations).
 - **Autofill is never automatic.** Selection happens in extension-owned UI, never in
   page-rendered DOM, and only on exact origin match. This is a direct response to the
   2025 DEF CON research where all 11 tested password managers were clickjackable.
@@ -95,7 +108,10 @@ The recovery key opens the envelopes; the file *is* the envelopes and the conten
 The UI warns you every time the backup goes stale. Keep the printed key and the backup
 file in **different places**, and keep the file in **at least two**.
 
-Backup files are fully encrypted — safe to put in Drive, Dropbox, S3, a USB stick, anywhere.
+Backup files contain **no plaintext secrets** — safe to put in Drive, Dropbox, S3, a USB
+stick, anywhere. The envelope around them is readable JSON, though, so a backup does
+reveal how many passkeys the vault has, when each was enrolled, their WebAuthn credential
+IDs, and **any device label you typed**. Don't put personal details in a device name.
 
 ---
 
@@ -109,7 +125,7 @@ cd yourvault
 npm install
 node scripts/fix-extension-id.mjs   # generates your own extension key (offline, no Google account)
 npm run build
-npm test                            # 140 tests
+npm test                            # 146 tests
 ```
 
 Then `chrome://extensions` → enable Developer mode → **Load unpacked** → select the `extension/` folder.
@@ -159,13 +175,29 @@ If a CSV has no password column, the import **fails loudly** instead of reportin
 
 ## Known limitations
 
+- **Revoking a passkey does not evict an attacker who already had the vault key.**
+  Rotation re-wraps every remaining unlock slot using a KEM public key that is stored
+  under the *old* vault key, and nothing binds that stored public key to the private half
+  its owner actually holds. Someone who reached the vault key once — an unlocked,
+  compromised device — can substitute their own public key into a slot before being
+  revoked; the next rotation then hands them the new key, while silently killing that slot
+  for its rightful owner. The daily passkey keeps working, so nothing looks wrong.
+  Rotation is deliberately possible without touching your authenticator, so no secret is
+  available at rotation time that could detect the substitution.
+  **If a device was compromised while unlocked, do a full recovery** (which mints an
+  entirely new key set and a new recovery kit) rather than revoking that device's passkey.
+  This is a design gap, found by audit and reproduced; a fix that makes the substitution
+  loudly detectable is planned.
 - **Passkey signatures are not post-quantum** (see above). Confidentiality is.
 - **The device secret is not hardware-sealed.** It is protected by a non-extractable
   `CryptoKey`, which resists reading the profile directory, but not arbitrary code
   running in the same browser profile. A browser extension cannot do better.
 - **Sync is manual** — you carry the backup file.
-- **Argon2id takes ~4s in pure JS.** It only runs at creation and recovery. It is
-  defence-in-depth, not load-bearing (the recovery key is already 256 bits).
+- **Argon2id takes ~4–5s in pure JS** (measured 4.7s at t=3, m=64 MiB). It runs on every
+  path that touches the recovery key: creating a vault, recovering (**twice** — once to
+  open the old kit, once to mint the new one), reissuing the kit, and enrolling a device
+  with the key. Importing a Bitwarden export that uses the Argon2 KDF also runs it once.
+  It is defence-in-depth, not load-bearing (the recovery key is already 256 bits).
 - **iOS / Safari are out of scope.** Apple does not pass WebAuthn extension data to
   external security keys, and third-party credential providers cannot serve PRF.
 
@@ -178,7 +210,7 @@ core/            Crypto core — pure JS, no DOM, runs in Node and the browser
   src/vault.js     vault model, rollback detection
   src/archive.js   backup / export format
   src/import/      Bitwarden + generic CSV importers
-  test/            140 tests
+  test/            146 tests
 extension/       Chrome MV3 extension (the only client)
 scripts/         build + extension-ID pinning
 ```

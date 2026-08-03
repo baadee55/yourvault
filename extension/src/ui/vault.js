@@ -17,6 +17,7 @@ import { importAny, BitwardenImportError } from '../../../core/src/import/index.
 import { buildPlaintextExport, buildPlaintextCsv, parseArchive, ArchiveError } from '../../../core/src/archive.js';
 import { newItem } from '../../../core/src/vault.js';
 import * as session from '../session.js';
+import { getDeviceId } from '../device.js';
 import { t, applyDom, initLang, saveLang, getLang } from '../i18n.js';
 
 const $ = (id) => document.getElementById(id);
@@ -268,11 +269,17 @@ async function renderSlots() {
   const tb = $('slots');
   tb.innerHTML = '';
   if (!s) return;
+  // ★ 「いま自分が使っている端末」を必ず見分けられるようにする。
+  //   端末名は復元経路でも作成画面の入力欄を使い回すので、実際には同じ名前が
+  //   何行も並ぶ。印が無いと、自分の解錠経路を1クリックで消せてしまう（監査で検出）。
+  const myDeviceId = await getDeviceId().catch(() => null);
   for (const slot of s.keyset.slots) {
     const tr = document.createElement('tr');
     const kind = slot.type === 'recovery' ? t('kindRecovery') : t('kindPasskey');
     const when = slot.createdAt ? new Date(slot.createdAt * 1000).toLocaleDateString() : '';
-    tr.innerHTML = `<td>${esc(kind)}</td><td>${esc(slot.deviceLabel ?? '')}</td><td class="muted">${esc(when)}</td>`;
+    const isMine = slot.type === 'passkey' && myDeviceId && slot.deviceId === myDeviceId;
+    const label = (slot.deviceLabel ?? '') + (isMine ? ` — ${t('thisDevice')}` : '');
+    tr.innerHTML = `<td>${esc(kind)}</td><td>${esc(label)}</td><td class="muted">${esc(when)}</td>`;
     const td = document.createElement('td');
     if (slot.type === 'passkey') {
       const b = document.createElement('button');
@@ -282,7 +289,7 @@ async function renderSlots() {
         guard(t('rotating'), async () => {
           const passkeys = s.keyset.slots.filter((x) => x.type === 'passkey');
           if (passkeys.length <= 1) throw new Error(t('lastPasskey'));
-          if (!confirm(t('confirmRevoke'))) return;
+          if (!confirm(isMine ? t('confirmRevokeSelf') : t('confirmRevoke'))) return;
           const rv = await vc.revokeSlot((x) => x.type === 'passkey' && x.credId === slot.credId && x.deviceId === slot.deviceId);
           if (rv.seq !== null) loadedSeq = rv.seq;
           banner(t('revokedOk'));
@@ -543,6 +550,11 @@ $('rec-go').addEventListener('click', () =>
   guard(t('restoreWorking'), async () => {
     const key = $('rec-key').value.trim();
     if (!key) throw new Error(t('enterRecoveryKey'));
+    // ★ 打ち込まれた復旧キーを画面に残さない。
+    //   復旧が終わると領域は display:none で隠れるだけなので、以前は次のロックまで
+    //   58文字がそのまま textarea に居座っていた（textarea の値はセッション復元の対象）。
+    //   復号済みの key はこの関数のローカル変数として持ち回る。
+    $('rec-key').value = '';
 
     // ① この端末のデータで復旧（ファイル不要）
     if (restoreMode === 'local') {
@@ -564,6 +576,23 @@ $('rec-go').addEventListener('click', () =>
 
     // ② この端末を追加する（保管庫はそのまま）
     if (restoreMode === 'enroll') {
+      const doEnroll = async () => {
+        const r = await vc.enrollThisDevice(key, $('reg-label').value.trim() || 'this device', {
+          // ★ WebAuthn は「取り消した」と「パスキーが無い」を区別できない
+          //   （どちらも NotAllowedError）。黙って新しい常駐パスキーを作ると、
+          //   Escape の押し間違いでハードウェアキーの有限なスロットを1つ潰す。
+          confirmCreateNew: async () => confirm(t('createNewPasskeyConfirm')),
+        });
+        items = r.items;
+        meta = r.meta;
+        loadedSeq = r.seq;
+        show('s-open');
+        render();
+        await renderSlots();
+        await renderBackupWarning();
+        banner(t('enrolledOk'));
+      };
+
       const res = await vc.importBackup(restoreArchiveText, false);
       if (!res.applied) {
         if (res.older && !confirm(t('olderConfirm', res.incoming.seq, res.current.seq))) return;
@@ -573,17 +602,24 @@ $('rec-go').addEventListener('click', () =>
             .join('\n');
           if (!confirm(t('slotsLostConfirm', res.lostSlots.length, list))) return;
         }
+        // ★ 上書きする前に、いまの状態を丸ごと控える。
+        //   取り込みは破壊的なのに、それを正当化する「端末の追加」はこの後で、
+        //   復旧キーの打ち間違い・パスキーの取り消し・PRF 非対応で普通に失敗する。
+        //   控えが無いと、成立しなかった取引の代金だけ払わされる（監査で検出）。
+        const snapshot = await vc.makeBackup().catch(() => null);
         await vc.importBackup(restoreArchiveText, true);
+        try {
+          await doEnroll();
+        } catch (e) {
+          if (snapshot) {
+            await vc.importBackup(snapshot.text, true).catch(() => {});
+            e.message = `${e.message}\n\n${t('enrollRolledBack')}`;
+          }
+          throw e;
+        }
+        return;
       }
-      const r = await vc.enrollThisDevice(key, $('reg-label').value.trim() || 'this device');
-      items = r.items;
-      meta = r.meta;
-      loadedSeq = r.seq;
-      show('s-open');
-      render();
-      await renderSlots();
-      await renderBackupWarning();
-      banner(t('enrolledOk'));
+      await doEnroll();
       return;
     }
 

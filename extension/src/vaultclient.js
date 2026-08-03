@@ -41,6 +41,7 @@ import {
   reencryptVault,
   unwrapSignSeed,
   signPublicKeyFromSeed,
+  verifyVaultRecord,
   newItem,
   RollbackError,
   SignatureError,
@@ -169,6 +170,11 @@ export async function unlock() {
   let vrk = null;
   for (const slot of keyset.slots) {
     if (slot.type !== SLOT_PASSKEY || slot.credId !== credentialId) continue;
+    // ★ slot.keyEpoch はレコードから来た値なので、keyset の世代と突き合わせる。
+    //   古いスロットレコードを現行 keyset に混ぜると、それ自体は辻褄が合っていて
+    //   openSlot が **旧世代の VRK** を返す。今までは後段の unwrapSignSeed が
+    //   意味の分からない DecryptError で落ちて、偶然そこで止まっていただけ。
+    if (slot.keyEpoch !== keyset.keyEpoch) continue;
     const kek = kekForPasskeySlot(prf, deviceSecret, slot, accountId);
     if (checkSlot(accountId, slot, kek)) {
       vrk = openSlot(accountId, slot, kek);
@@ -369,8 +375,44 @@ export async function importBackup(text, force = false) {
     };
   }
 
-  await store.saveState({ keyset: inc.keyset, vault: inc.vault, markDirty: false });
-  if (inc.vault) await store.noteSeen(inc.vault.seq, inc.vault.keyEpoch);
+  // ★ コミットする前に、鍵を持たない状態でできる検証を全部やる。
+  //   ここを飛ばすと、封筒がでたらめなファイルでも「取り込み成功」になり、
+  //   手元の唯一の保管庫が壊れる（監査で実測）。復元は暗号が判定する——では遅い。
+  //   保存してからでは元の状態が既に無い。
+  if (state.keyset) {
+    // 署名鍵はローテーションを越えて不変＝アカウントの同一性そのもの。
+    if (state.keyset.signPublicKey !== inc.keyset.signPublicKey) {
+      throw new ArchiveError(
+        'このバックアップは、この端末の保管庫と同じアカウントの署名鍵を持っていません。' +
+          '取り込むと今の保管庫が壊れます。',
+        'signkey_mismatch',
+      );
+    }
+  }
+  if (inc.vault) {
+    const ok = verifyVaultRecord({
+      accountId: fromB64url(inc.accountId),
+      signPublicKey: fromB64url(inc.keyset.signPublicKey),
+      record: inc.vault,
+    });
+    if (!ok) {
+      throw new ArchiveError(
+        'このバックアップの署名が検証できません（壊れているか、改変されています）。取り込みを中止しました。',
+        'bad_signature',
+      );
+    }
+  }
+
+  await store.saveState({
+    keyset: inc.keyset,
+    vault: inc.vault,
+    // ★ 取り込んだ直後の状態は「どのファイルとも一致しない」＝未バックアップ。
+    //   以前は markDirty:false のままで、古いファイルを取り込んだ後も
+    //   緑の「バックアップ済み」が出続けていた（監査で検出）。
+    markDirty: true,
+    // 承知のうえで古い版を適用した時だけ、巻き戻し検出の基準線を張り直す。
+    resetSeen: force && older,
+  });
   await session.lock(); // 取り込んだら必ずロックし直す（古い鍵を持ち越さない）
   return { applied: true, older, lostSlots, incoming: { seq: incSeq, keyEpoch: incEpoch }, current: seen };
 }
@@ -411,7 +453,7 @@ export async function addPasskey(label = 'passkey') {
  * この端末を既存アカウントに登録する（別端末でバックアップを作り、ここへ持ってきた場合）。
  * 復旧キーで一度だけ開いて、この端末のパスキー封筒を足す。
  */
-export async function enrollThisDevice(recoveryKeyText, label = 'this device') {
+export async function enrollThisDevice(recoveryKeyText, label = 'this device', { confirmCreateNew } = {}) {
   const state = await store.loadState();
   if (!state.keyset) throw new Error('先にバックアップファイルを取り込んでください');
 
@@ -446,20 +488,56 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device') {
   let prf;
   try {
     ({ credentialId, prf } = await assertWithPrf(existing));
+    // ★ 返ってきた credential が本当に登録済みのものか確かめる。
+    //   allowCredentials を尊重しない提供者が別の credential を返した場合、
+    //   確認しないと「身に覚えのないパスキーが解錠経路として登録される」。
+    //   解錠側は vaultclient.js の unlock() で同じ検査をしている。
+    if (!existing.includes(credentialId)) {
+      throw new PasskeyError('登録済みでないパスキーが返されました', 'unknown_credential');
+    }
   } catch (e) {
     if (!(e instanceof PasskeyError)) throw e;
-    // この端末には既存のパスキーが無い（別ブランドの認証器など）。新しく作る。
+    // ★ 「ユーザーが取り消した」と「この端末にパスキーが無い」は **区別できない**。
+    //   WebAuthn は credential の存在を漏らさないため、どちらも NotAllowedError で返る。
+    //   ここで黙って createPasskeyWithPrf に落ちると、Escape を押しただけで
+    //   新しい常駐パスキーが作られる。ハードウェアキーの常駐スロットは有限で、
+    //   WebAuthn に削除 API は無い＝押し間違いが不可逆に効く（監査で検出）。
+    //   なので呼び出し側に確認させる。確認手段が無ければ作らない（安全側）。
+    if (typeof confirmCreateNew !== 'function' || !(await confirmCreateNew(e))) throw e;
     ({ credentialId, prf } = await createPasskeyWithPrf(accountId, label, existing));
   }
 
   const deviceSecret = await deviceSecretForNewSlot();
   const deviceId = await getDeviceId();
 
-  // 同じ (credential, 端末) の重複スロットを作らない
-  if (keyset.slots.some((x) => x.type === SLOT_PASSKEY && x.credId === credentialId && x.deviceId === deviceId)) {
+  // 同じ (credential, 端末) のスロットが既にある場合。
+  //
+  // ★ ここを「常に拒否」にしてはいけない（監査で検出した閉ループ）。
+  //   ブラウザの閲覧データ削除で IndexedDB だけが消えると、端末秘密は
+  //   作り直されるのに deviceId は storage.local に残る。すると
+  //   「レコードは在るが、いまの端末秘密では**開けない**」死んだスロットが残り、
+  //   単純な重複判定だと必ずここで撥ねられる。
+  //   その時のエラー文は「この端末を追加してください」と案内しているので、
+  //   復旧キットを両方持っている人が永久に同じ画面を往復することになる。
+  //
+  //   なので「実際に開けるか」で判定する。開けるなら本当に登録済み（拒否）。
+  //   開けないなら死骸なので**置き換える**（同時に亡霊スロットの掃除にもなる）。
+  const sameId = keyset.slots.filter(
+    (x) => x.type === SLOT_PASSKEY && x.credId === credentialId && x.deviceId === deviceId,
+  );
+  const liveDup = sameId.some((x) => {
+    const kek = kekForPasskeySlot(prf, deviceSecret, x, accountId);
+    try {
+      return checkSlot(accountId, x, kek);
+    } finally {
+      clean(kek);
+    }
+  });
+  if (liveDup) {
     clean(prf, recoveryKey);
     throw new Error('この端末とこのパスキーの組み合わせは既に登録されています');
   }
+  const deadIds = new Set(sameId.map((x) => x.encKemSeed));
   const slot = addPasskeySlot({
     vrk,
     accountId,
@@ -479,7 +557,9 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device') {
     ? openVault({ accountId, vrk, signPublicKey: signPub, record: state.vault, lastSeen: state.lastSeen })
     : { items: [], meta: {} };
 
-  const next = { ...keyset, slots: [...keyset.slots, slot] };
+  // 死骸スロットは落として新しいものに差し替える（増やさない）
+  const kept = keyset.slots.filter((x) => !deadIds.has(x.encKemSeed));
+  const next = { ...keyset, slots: [...kept, slot] };
   await store.saveState({ keyset: next, vault: state.vault ?? undefined });
   await session.setUnlocked({ vrk, accountId, signSeed, keyset: next, vaultRecord: state.vault });
 

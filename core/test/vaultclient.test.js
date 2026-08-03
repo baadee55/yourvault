@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { installFakeEnv, resetDevice } from './_fakeenv.js';
+import { installFakeEnv, resetDevice } from '../testutil/fakeenv.js';
 
 /**
  * 拡張側（extension/src）のロジックのテスト。
@@ -265,4 +265,96 @@ test('lastSeen は前進のみ（noteSeen で後退しない）', async () => {
   assert.equal((await store.getLastSeen()).seq, 10);
   await store.noteSeen(3, 0);
   assert.equal((await store.getLastSeen()).keyEpoch, 1);
+});
+
+// ---------------------------------------------------------------------------
+// 敵対的監査で見つかった取り込み経路の穴（再発防止）
+// ---------------------------------------------------------------------------
+
+/** seed() した状態から、正規のバックアップ本文を作る */
+async function archiveOf() {
+  const st = await store.loadState();
+  return buildArchive({
+    accountId: st.keyset.accountId,
+    keyset: st.keyset,
+    vault: st.vault,
+    createdAt: now(),
+  });
+}
+
+test('★ saveState は lastSeen を後退させない（巻き戻し検出の基準線を守る）', async () => {
+  resetDevice();
+  const { acc, signSeed } = await seed();
+  await vc.save([newItem({ name: 'A', password: 'p' })], {}, 1); // seq=2
+  await vc.save([newItem({ name: 'B', password: 'q' })], {}, 2); // seq=3
+  assert.equal((await store.getLastSeen()).seq, 3);
+
+  // 古い版を書き戻しても基準線は下がらない
+  const old = sealVault({
+    accountId: acc.secrets.accountId,
+    vrk: acc.secrets.vrk,
+    signSeed,
+    keyEpoch: acc.keyset.keyEpoch,
+    seq: 1,
+    items: [],
+    meta: {},
+  });
+  const st = await store.loadState();
+  await store.saveState({ keyset: st.keyset, vault: old });
+  assert.equal((await store.getLastSeen()).seq, 3, 'lastSeen が後退している＝巻き戻し検出が死ぬ');
+
+  // 「これを新しい基準にする」と明示した時だけ下がる
+  await store.saveState({ keyset: st.keyset, vault: old, resetSeen: true });
+  assert.equal((await store.getLastSeen()).seq, 1);
+});
+
+test('★ 署名が合わないバックアップは取り込まない（保存する前に弾く）', async () => {
+  resetDevice();
+  await seed([newItem({ name: 'real', password: 'p' })]);
+  const good = await archiveOf();
+  const before = await store.loadState();
+
+  // 封筒の中身を差し替えた偽ファイル（digest は作り直すので「壊れている」とは判定されない）
+  const doc = JSON.parse(good);
+  doc.vault.blob = toB64url(randomBytes(64));
+  delete doc.digest;
+  const forged = JSON.stringify(doc);
+
+  await assert.rejects(
+    () => vc.importBackup(forged, true),
+    (e) => e.code === 'bad_signature',
+    '署名を見ずに取り込んでいる',
+  );
+
+  const after = await store.loadState();
+  assert.equal(after.vault.blob, before.vault.blob, '弾いたはずなのに手元の保管庫が書き換わっている');
+});
+
+test('★ 別のアカウントの署名鍵を持つファイルは取り込まない', async () => {
+  resetDevice();
+  await seed();
+  const good = await archiveOf();
+  const doc = JSON.parse(good);
+  doc.keyset.signPublicKey = toB64url(randomBytes(1988));
+  delete doc.digest;
+
+  await assert.rejects(
+    () => vc.importBackup(JSON.stringify(doc), true),
+    (e) => e.code === 'signkey_mismatch',
+  );
+});
+
+test('★ 取り込んだ直後は「未バックアップ」になる（緑のまま嘘をつかない）', async () => {
+  resetDevice();
+  await seed([newItem({ name: 'A', password: 'p' })]);
+  const text = await archiveOf();
+  await vc.noteBackupSaved(1);
+  assert.equal((await vc.backupState()).dirty, false);
+
+  await vc.importBackup(text, true);
+  assert.equal(
+    (await vc.backupState()).dirty,
+    true,
+    '取り込んだ後も「バックアップ済み」のままだと、どのファイルとも一致しない状態を安全だと表示する',
+  );
 });

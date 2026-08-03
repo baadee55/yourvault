@@ -199,8 +199,10 @@ export function openSlot(accountId, slot, kek) {
   try {
     // ML-KEM は理論上ごく稀に decapsulation が失敗する（ML-KEM-768 で 2^-164.8）。
     // その場合 implicit rejection で別の共有秘密が返り、ここの AEAD が落ちる。
-    // 「改竄」ではなく「もう一度試す」で回復しうるので、呼び出し側は
-    // この失敗を即座に「データ破損」と断定しないこと。
+    //
+    // ★ ただし **再試行しても回復しない**。decapsulate は (ct, sk) に対して決定的なので、
+    //   同じ入力なら永久に同じ失敗になる（以前ここに「もう一度試せば回復しうる」と
+    //   書いていたのは誤り）。回復させたいなら rotateVrk で封入し直すしかない。
     const vrk = open(wrapKey, fromB64url(slot.encVrk), slotCtxVrk(accountId, slot, KIND.ENVELOPE));
     if (vrk.length !== KEY_LEN) throw new DecryptError();
     return vrk;

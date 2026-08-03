@@ -181,6 +181,26 @@ test('復旧キー: 不正な入力を型で弾く', () => {
   assert.throws(() => decodeRecoveryKey(null), RecoveryKeyError);
 });
 
+test('★ 復旧キーの I↔1 / O↔0 読み替えは、先頭の LV1 にも効く', () => {
+  // 紙には「I と 1、O と 0 は自動的に読み替えます」と書いてある。
+  // 以前はその読み替えが本体にしか効いておらず、手で書き写した人が
+  // LVI- や LVl- と書くと、中身が完全に正しくても撥ねられていた。
+  // 日本語IMEの既定（全角）も同じく撥ねられていた。
+  const { bytes: key, text } = generateRecoveryKey(); // "LV1-...."
+  const body = text.slice(3); // "-...."
+
+  for (const prefix of ['LV1', 'LVI', 'LVl', 'lvi', 'ＬＶ１']) {
+    const got = decodeRecoveryKey(prefix + body);
+    assert.ok(timingSafeEqual(got, key), `${prefix} が読み替えられていない`);
+  }
+});
+
+test('★ 復旧キーに余分な文字がついていたら通さない', () => {
+  // 二重貼り付け。以前は「36バイト以上」しか見ておらず黙って成功していた。
+  const { text } = generateRecoveryKey();
+  assert.throws(() => decodeRecoveryKey(text + text.slice(4)), RecoveryKeyError);
+});
+
 test('base64url / crockford の往復', () => {
   for (let i = 0; i < 40; i++) {
     const b = randomBytes(i);

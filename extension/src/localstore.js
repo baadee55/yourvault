@@ -101,10 +101,25 @@ export async function hasAccount() {
  * 鍵のローテーションでは両方が同じ世代でなければ保管庫が開かなくなるので、
  * 別々に書ける API を用意しない。
  */
-export async function saveState({ keyset, vault, markDirty = true }) {
+export async function saveState({ keyset, vault, markDirty = true, resetSeen = false }) {
   const entries = [[K_KEYSET, keyset]];
   if (vault !== undefined) entries.push([K_VAULT, vault]);
-  if (vault) entries.push([K_LASTSEEN, { seq: vault.seq, keyEpoch: vault.keyEpoch }]);
+
+  // ★ lastSeen（巻き戻し検出の基準線）は **勝手に下げない**。
+  //   以前はここで無条件に上書きしていたため、noteSeen() の「前進のみ」が
+  //   本番では一度も効いていなかった（saveState の後に呼ばれるので手遅れ）。
+  //   その結果、承知のうえで古いファイルを1回復元すると基準線が下がり、
+  //   以後は**旧ブランチの版が警告ゼロで適用される**（監査で実測）。
+  //   下げてよいのは「これを新しい基準にする」と明示した復元だけ。
+  if (vault) {
+    const cur = await get(K_LASTSEEN);
+    const goesBack =
+      !!cur && (vault.keyEpoch < cur.keyEpoch || (vault.keyEpoch === cur.keyEpoch && vault.seq < cur.seq));
+    if (!goesBack || resetSeen) {
+      entries.push([K_LASTSEEN, { seq: vault.seq, keyEpoch: vault.keyEpoch }]);
+    }
+  }
+
   if (markDirty) {
     entries.push([K_BACKUP, { dirty: true, at: null, seq: vault ? vault.seq : null }]);
   }
