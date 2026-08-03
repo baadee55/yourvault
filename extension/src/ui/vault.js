@@ -411,6 +411,60 @@ $('it-del').addEventListener('click', () =>
 // 復旧キットの表示（バックアップ保存とセット）
 // ---------------------------------------------------------------------------
 
+/**
+ * 解錠結果を画面に反映する共通経路。
+ *
+ * ★ 描く直前に**もう一度ロック状態を確かめる**。
+ *   wipeLocalState() は storage の変化イベントで動くので、「イベントが走った後に
+ *   代入される」ものは消せない。復旧キットの表示は数分ブロックするため、
+ *   その間にロックされると、閉じた後で復号済みの一覧を描いて緑の成功バナーまで
+ *   出してしまう（ロック中なのに中身が画面に出る）。await のたびに前提が
+ *   古くなるので、最後に一度だけ確かめてから描く（監査で検出）。
+ */
+async function applyOpened(r) {
+  if (!(await session.isUnlocked())) throw new Error('locked');
+  items = r.items;
+  meta = r.meta;
+  loadedSeq = r.seq;
+  show('s-open');
+  render();
+  await renderSlots();
+  await renderBackupWarning();
+  await renderSettings();
+}
+
+// ---------------------------------------------------------------------------
+// 設定（自動ロック時間・この端末から消す）
+// ---------------------------------------------------------------------------
+
+async function renderSettings() {
+  const sel = $('set-lockmin');
+  if (!sel) return;
+  sel.value = String(await session.lockMinutes());
+}
+
+$('set-lockmin')?.addEventListener('change', () =>
+  guard(t('saving'), async () => {
+    await session.setLockMinutes($('set-lockmin').value);
+    await session.touch();
+    banner(t('lockMinutesSaved', $('set-lockmin').value));
+  }),
+);
+
+$('btn-wipe')?.addEventListener('click', () =>
+  guard(t('working'), async () => {
+    // ★ 不可逆。バックアップファイルと復旧キーが無ければ二度と戻らない。
+    if (!confirm(t('confirmWipe1'))) return;
+    if (!confirm(t('confirmWipe2'))) return;
+    await vc.wipeThisDevice();
+    items = [];
+    meta = {};
+    loadedSeq = null;
+    show('s-locked');
+    banner(t('wipedOk'));
+  }),
+);
+
 function showKit(kitText, archive) {
   return new Promise((resolve) => {
     const dlg = $('dlg-kit');
@@ -524,13 +578,7 @@ $('btn-unlock').addEventListener('click', () =>
       banner(t('needsEnrollment'), 'warn');
       return;
     }
-    items = r.items;
-    meta = r.meta;
-    loadedSeq = r.seq;
-    show('s-open');
-    render();
-    await renderSlots();
-    await renderBackupWarning();
+    await applyOpened(r);
     restoreEditorDraft(); // 自動ロックで預かった書きかけを戻す
   }),
 );
@@ -592,13 +640,7 @@ $('reg-go').addEventListener('click', () =>
   guard(t('creating'), async () => {
     const r = await vc.register($('reg-label').value.trim() || 'vault', getLang());
     await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
-    items = [];
-    meta = {};
-    loadedSeq = r.seq;
-    show('s-open');
-    render();
-    await renderSlots();
-    await renderBackupWarning();
+    await applyOpened({ items: [], meta: {}, seq: r.seq });
     banner(t('createdOk'));
   }),
 );
@@ -618,13 +660,7 @@ $('rec-go').addEventListener('click', () =>
       if (!confirm(t('localRecoverConfirm'))) return;
       const r = await vc.recoverLocal(key, 'recovered', getLang());
       await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
-      items = r.items;
-      meta = r.meta;
-      loadedSeq = r.seq;
-      show('s-open');
-      render();
-      await renderSlots();
-      await renderBackupWarning();
+      await applyOpened(r);
       banner(t('recoveredOk'));
       return;
     }
@@ -640,13 +676,7 @@ $('rec-go').addEventListener('click', () =>
           //   Escape の押し間違いでハードウェアキーの有限なスロットを1つ潰す。
           confirmCreateNew: async () => confirm(t('createNewPasskeyConfirm')),
         });
-        items = r.items;
-        meta = r.meta;
-        loadedSeq = r.seq;
-        show('s-open');
-        render();
-        await renderSlots();
-        await renderBackupWarning();
+        await applyOpened(r);
         banner(t('enrolledOk'));
       };
 
@@ -700,13 +730,7 @@ $('rec-go').addEventListener('click', () =>
       r = await vc.recover(restoreArchiveText, key, 'recovered', getLang(), true);
     }
     await showKit(r.kitText, { text: r.archive, filename: r.filename, seq: r.seq });
-    items = r.items;
-    meta = r.meta;
-    loadedSeq = r.seq;
-    show('s-open');
-    render();
-    await renderSlots();
-    await renderBackupWarning();
+    await applyOpened(r);
     banner(t('recoveredOk'));
   }),
 );
@@ -816,13 +840,7 @@ $('imp-go').addEventListener('click', () =>
   if (s) {
     try {
       const r = await vc.unlockFromSession();
-      items = r.items;
-      meta = r.meta;
-      loadedSeq = r.seq;
-      show('s-open');
-      render();
-      await renderSlots();
-      await renderBackupWarning();
+      await applyOpened(r);
       return;
     } catch {
       await session.lock();

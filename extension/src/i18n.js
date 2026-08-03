@@ -390,6 +390,37 @@ const M = {
     ja: '自動ロック前に編集していた内容を戻しました。保存し直してください。',
     en: 'Restored what you were editing before the auto-lock. Save it again.',
   },
+  settingsTitle: { ja: '設定', en: 'Settings' },
+  lockMinutesLabel: { ja: '自動ロックまで（分）', en: 'Auto-lock after (minutes)' },
+  lockMinutesSaved: {
+    ja: (n) => `自動ロックを ${n} 分に変更しました。`,
+    en: (n) => `Auto-lock is now ${n} minute${Number(n) === 1 ? '' : 's'}.`,
+  },
+  working: { ja: '処理中…', en: 'Working…' },
+  btnWipeDevice: { ja: 'この端末から保管庫を消す', en: 'Remove this vault from this device' },
+  wipeNote: {
+    ja:
+      'この端末のデータだけを消します。バックアップファイルと復旧キーの両方があれば戻せますが、' +
+      '片方でも欠けていると二度と戻りません。',
+    en:
+      'Erases this device\'s copy only. You can come back with your backup file AND your recovery key — ' +
+      'without both, the data is gone for good.',
+  },
+  confirmWipe1: {
+    ja:
+      'この端末から保管庫を消します。\n\n' +
+      '戻すには「バックアップファイル」と「復旧キー」の**両方**が要ります。\n' +
+      '両方が手元にあることを確認しましたか？',
+    en:
+      'This removes the vault from this device.\n\n' +
+      'Getting back in requires BOTH your backup file and your recovery key.\n' +
+      'Have you confirmed you have both?',
+  },
+  confirmWipe2: {
+    ja: '最終確認です。本当に消しますか？ この操作は取り消せません。',
+    en: 'Last check. Really erase it? This cannot be undone.',
+  },
+  wipedOk: { ja: 'この端末から消しました。', en: 'Removed from this device.' },
   slotsGainedConfirm: {
     ja: (n, list) =>
       `⚠️ このバックアップには、いまこの端末が知らない解錠経路が ${n} 個入っています:\n${list}\n\n` +

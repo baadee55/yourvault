@@ -252,13 +252,17 @@ export function parseExport(raw, password) {
       // 中身は意味のないランダム UUID。MAC が通るかどうかだけを見る。
       decryptEncString(doc.encKeyValidation_DO_NOT_EDIT, key);
       const inner = decryptEncString(doc.data, key);
-      return { format, doc: JSON.parse(inner), rows: null };
+      // ★ 復号した平文をそのまま JSON.parse しない。
+      //   V8 の SyntaxError はメッセージに入力の一部（約30文字）を埋め込むので、
+      //   それが画面のエラー欄と e.stack に出る＝**復号済みの保管庫の中身が漏れる**。
+      //   利用者自身のデータではあるが、ここは出す場所ではない（監査で検出）。
+      return { format, doc: parseJsonQuietly(inner, 'decrypted'), rows: null };
     } finally {
       clean(key);
     }
   }
 
-  if (format === 'plain-json') return { format, doc: JSON.parse(text.trim()), rows: null };
+  if (format === 'plain-json') return { format, doc: parseJsonQuietly(text.trim(), 'plain'), rows: null };
 
   throw new BitwardenImportError('Bitwarden のエクスポートとして認識できませんでした', 'unknown_format');
 }
@@ -313,10 +317,39 @@ function validHostname(h) {
   return HOSTNAME_RE.test(h);
 }
 
+/**
+ * JSON.parse の失敗メッセージに入力の中身を混ぜない。
+ * V8 は SyntaxError に入力の一部を埋め込むので、そのまま投げると
+ * 復号済みの保管庫の中身が画面とスタックトレースに出てしまう。
+ */
+function parseJsonQuietly(text, what) {
+  try {
+    return JSON.parse(text);
+  } catch {
+    throw new BitwardenImportError(
+      what === 'decrypted'
+        ? 'ファイルは復号できましたが、中身が壊れています（JSON として読めません）'
+        : 'JSON として読めないファイルです',
+      'bad_json',
+    );
+  }
+}
+
+/** 1項目あたりのオリジン数の上限。これを超えるのは実データでなく細工されたファイル。 */
+const MAX_ORIGINS_PER_ITEM = 200;
+
 export function normalizeUris(uris) {
   const origins = [];
+  // ★ 重複判定は Set で行う。以前は origins.includes() だったので O(n^2) になり、
+  //   URL 欄に空白区切りで数十万個のホストを詰めた **CSV 1行**だけで
+  //   UI スレッドが数十億回の比較に入り、タブが固まった（監査で検出）。
+  const seen = new Set();
   const dropped = [];
   for (const u of uris ?? []) {
+    if (origins.length >= MAX_ORIGINS_PER_ITEM) {
+      dropped.push(typeof u === 'string' ? u : (u?.uri ?? '(too many)'));
+      continue;
+    }
     const raw = typeof u === 'string' ? u : u?.uri;
     if (!raw || typeof raw !== 'string') continue;
     const candidate = /^[a-zA-Z][a-zA-Z0-9+.-]*:\/\//.test(raw) ? raw : `https://${raw}`;
@@ -332,7 +365,10 @@ export function normalizeUris(uris) {
         continue;
       }
       const origin = url.origin;
-      if (!origins.includes(origin)) origins.push(origin);
+      if (!seen.has(origin)) {
+        seen.add(origin);
+        origins.push(origin);
+      }
     } catch {
       dropped.push(raw);
     }

@@ -132,6 +132,17 @@ export async function lockMinutes() {
   return Number.isInteger(v) && v >= 1 && v <= 240 ? v : DEFAULT_LOCK_MINUTES;
 }
 
+/**
+ * 自動ロックまでの分数を保存する。
+ * ★ 以前は読み出す口だけがあって**書き込む口が無かった**ので、ポップアップは
+ *   利用者が変えられない数字を「あと N 分でロック」と表示していた（監査で検出）。
+ */
+export async function setLockMinutes(v) {
+  const n = Number(v);
+  if (!Number.isInteger(n) || n < 1 || n > 240) throw new Error('lockMinutes must be 1..240');
+  await chrome.storage.local.set({ lockMinutes: n });
+}
+
 // 「最後に見た seq / keyEpoch」は localstore.js（IndexedDB）が持つ。
 // サーバレスなので保管庫の実体と同じ場所で管理するのが自然で、
 // 二重管理して食い違うのを避ける。
