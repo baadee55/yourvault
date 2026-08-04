@@ -38,6 +38,8 @@ const K_KEYSET = 'keyset';
 const K_VAULT = 'vault';
 const K_LASTSEEN = 'lastSeen';
 const K_BACKUP = 'backup';
+/** この端末で実際に開けた解錠スロット（"p|credId|deviceId" 形式）。手元にしか無い情報。 */
+const K_LIVESLOTS = 'openedSlots';
 
 function open() {
   return new Promise((resolve, reject) => {
@@ -83,6 +85,56 @@ async function putAll(entries) {
   }
 }
 
+/** 比較に失敗した（先に誰かが書いていた）ことを示す */
+export class CasMismatchError extends Error {
+  constructor(expected, actual) {
+    super(`localstore: expected seq ${expected} but found ${actual}`);
+    this.name = 'CasMismatchError';
+    this.expected = expected;
+    this.actual = actual;
+  }
+}
+
+/**
+ * 「読んだ時と同じ版のままなら書く」を **1トランザクションの中で**行う。
+ *
+ * ★ なぜ要るか
+ *   保存は loadState() で seq を読み、sealVault で封をして、saveState() で書く。
+ *   読みと書きが別トランザクションなので、その間（実測 43.8ms／50件・ML-DSA の署名が支配的）に
+ *   別のタブが書き込むと、**両方が「保存しました」と表示して片方の中身だけが残る**。
+ *   保管庫のタブはポップアップから何枚でも開けるので、これは現実に起こる。
+ *
+ * @param {number|null} expectedSeq 直前に読んだ seq（保管庫がまだ無ければ null）
+ */
+export async function putAllIfSeq(expectedSeq, entries) {
+  const db = await open();
+  try {
+    await new Promise((resolve, reject) => {
+      const tx = db.transaction(STORE, 'readwrite');
+      const os = tx.objectStore(STORE);
+      const cur = os.get(K_VAULT);
+      cur.onsuccess = () => {
+        const actual = cur.result ? cur.result.seq : null;
+        if (actual !== expectedSeq) {
+          tx.abort();
+          reject(new CasMismatchError(expectedSeq, actual));
+          return;
+        }
+        for (const [k, v] of entries) {
+          if (v === null) os.delete(k);
+          else os.put(v, k);
+        }
+      };
+      cur.onerror = () => reject(cur.error);
+      tx.oncomplete = () => resolve();
+      tx.onerror = () => reject(tx.error);
+      tx.onabort = (e) => reject(tx.error ?? new CasMismatchError(expectedSeq, undefined));
+    });
+  } finally {
+    db.close();
+  }
+}
+
 // ---------------------------------------------------------------------------
 
 export async function loadState() {
@@ -113,7 +165,7 @@ export async function hasAccount() {
  *    実際に recoverFrom で resetSeen を渡し忘れてこの状態を作り込んだ）
  * @test ★ 復旧は巻き戻し検出の基準線を張り直す
  */
-export async function saveState({ keyset, vault, markDirty = true, resetSeen = false }) {
+export async function saveState({ keyset, vault, markDirty = true, resetSeen = false, expectSeq = undefined }) {
   const entries = [[K_KEYSET, keyset]];
   if (vault !== undefined) entries.push([K_VAULT, vault]);
 
@@ -147,7 +199,11 @@ export async function saveState({ keyset, vault, markDirty = true, resetSeen = f
   if (markDirty) {
     entries.push([K_BACKUP, { dirty: true, at: null, seq: vault ? vault.seq : null }]);
   }
-  await putAll(entries);
+  // expectSeq が渡された保存（＝通常の編集保存）は、比較と書き込みを同一トランザクションで行う。
+  // 渡されない保存（登録・復旧・取り込み・ローテーション）は、そもそも版を進める操作ではないか、
+  // 直前に人間の確認を取っているので比較しない。
+  if (expectSeq === undefined) await putAll(entries);
+  else await putAllIfSeq(expectSeq, entries);
 }
 
 /** バックアップを書き出したことを記録する（UI の警告を消すため）。 */
@@ -161,6 +217,29 @@ export async function getBackupState() {
 
 export async function getLastSeen() {
   return await get(K_LASTSEEN);
+}
+
+/**
+ * 「この端末で実際に開いた解錠スロット」を覚えておく。
+ *
+ * ★ なぜ要るか
+ *   `assertUnlockInvariant` も UI も、数えているのは**レコードの数**であって
+ *   「開けるかどうか」ではない（他端末のスロットを開く鍵は手元に無いので判定できない）。
+ *   そのため死んだレコード——その端末のデータを消した、OS からパスキーを消した——が
+ *   残っていると、「経路が2つある」と表示したまま
+ *   **唯一生きているパスキーを失効できてしまう**（監査で検出）。
+ *   手元で確実に言えるのは「このスロットは実際に開いた」だけなので、それを記録する。
+ *   他端末のスロットについては何も言えない＝**拒否ではなく警告**に使う。
+ */
+export async function noteSlotOpened(slotKey) {
+  const cur = (await get(K_LIVESLOTS)) ?? [];
+  if (cur.includes(slotKey)) return;
+  await putAll([[K_LIVESLOTS, [...cur, slotKey]]]);
+}
+
+/** この端末で開いた実績のあるスロットの一覧 */
+export async function openedSlots() {
+  return (await get(K_LIVESLOTS)) ?? [];
 }
 
 /**

@@ -53,7 +53,7 @@ import { decodeRecoveryKey, encodeRecoveryKey, recoveryKitText } from '../../cor
 import { buildArchive, parseArchive, archiveFilename, ArchiveError } from '../../core/src/archive.js';
 import { toB64url, fromB64url, clean, randomBytes } from '../../core/src/bytes.js';
 import { createPasskeyWithPrf, assertWithPrf, selfTest, rpId, PasskeyError } from './passkey.js';
-import { getDeviceSecret, getDeviceId, resetDeviceSecret } from './device.js';
+import { getDeviceSecret, getDeviceId, resetDeviceSecret, forgetDevice } from './device.js';
 import * as store from './localstore.js';
 import * as session from './session.js';
 
@@ -61,6 +61,10 @@ export { PasskeyError, RollbackError, SignatureError, ArchiveError, SlotTamperEr
 export { newItem };
 
 const now = () => Math.floor(Date.now() / 1000);
+
+/** スロットを一意に指す文字列（保存先はローカルのみ・ファイルには入らない） */
+export const slotKeyOf = (s) =>
+  s.type === SLOT_RECOVERY ? `r|${s.kdfSalt}` : `p|${s.credId}|${s.deviceId}`;
 
 /**
  * **新しいスロットを作る流れ専用**の端末秘密取得。
@@ -182,6 +186,8 @@ export async function unlock() {
     if (checkSlot(accountId, slot, kek)) {
       vrk = openSlot(accountId, slot, kek);
       clean(kek);
+      // ★ 「このスロットは実際に開いた」を覚えておく。失効の可否判断に使う唯一の根拠。
+      await store.noteSlotOpened(slotKeyOf(slot));
       break;
     }
     clean(kek);
@@ -295,7 +301,16 @@ export async function save(items, meta = {}, baseSeq = undefined) {
     throw new VaultTooLargeError();
   }
 
-  await store.saveState({ keyset: s.keyset, vault });
+  // ★ 上の seq 比較（:282）と、この書き込みの間には sealVault があり、
+  //   ML-DSA の署名で実測 40ms 超かかる。その間に別のタブが書くと
+  //   **両方が「保存しました」と表示して片方の中身だけが残る**（監査で実測）。
+  //   比較を書き込みと同じトランザクションの中でやり直す。
+  try {
+    await store.saveState({ keyset: s.keyset, vault, expectSeq: state.vault ? state.vault.seq : null });
+  } catch (e) {
+    if (e?.name !== 'CasMismatchError') throw e;
+    throw new ConflictError(base, e.actual ?? -1);
+  }
   await session.setUnlocked({ ...s, vaultRecord: vault });
   return vault.seq;
 }
@@ -433,7 +448,7 @@ export async function importBackup(text, force = false) {
   //   後から足した予備のハードウェアキーのスロットが黙って消える。
   //   予備の鍵は「主鍵を失った時の保険」なのに、それが消えたことに気付けない。
   //   → 手元にあって取り込むと失われるスロットも、停止理由として扱う。
-  const slotKey = (s) => (s.type === SLOT_RECOVERY ? `r|${s.kdfSalt}` : `p|${s.credId}|${s.deviceId}`);
+  const slotKey = slotKeyOf;
   const incKeys = new Set((inc.keyset.slots ?? []).map(slotKey));
   const lostSlots = (state.keyset?.slots ?? [])
     .filter((s) => !incKeys.has(slotKey(s)))
@@ -721,6 +736,31 @@ export async function enrollThisDevice(recoveryKeyText, label = 'this device', {
 // 失効・復旧キットの作り直し（どちらも VRK ローテーションを伴う）
 // ---------------------------------------------------------------------------
 
+/**
+ * この失効を行うと、**この端末で開いた実績のあるパスキーが1本も残らなくなるか**を調べる。
+ *
+ * ★ なぜレコード数では足りないか
+ *   `assertUnlockInvariant` も UI も数えているのはレコードの数で、開けるかは見ていない
+ *   （他端末のスロットを開く鍵は手元に無いので原理的に判定できない）。
+ *   そのため、ブラウザのデータを消した端末や OS からパスキーを削除した端末の
+ *   **死んだレコード**が残っていると、「経路は2つある」と表示したまま
+ *   唯一生きているパスキーを失効できてしまう（監査で検出）。
+ *   手元で確実に言えるのは「このスロットは実際に開いた」だけなので、それで警告する。
+ *   他端末に生きた鍵がある可能性は否定できないので、**拒否ではなく確認**にする。
+ *
+ * @returns {Promise<{losingAllOpened: boolean, remaining: number}>}
+ */
+export async function revokePreflight(predicate) {
+  const state = await store.loadState();
+  const slots = state.keyset?.slots ?? [];
+  const opened = new Set(await store.openedSlots());
+  const kept = slots.filter((s) => s.type === SLOT_PASSKEY && !predicate(s));
+  return {
+    losingAllOpened: opened.size > 0 && !kept.some((s) => opened.has(slotKeyOf(s))),
+    remaining: kept.length,
+  };
+}
+
 export async function revokeSlot(predicate) {
   const r = await rotateAndReplace({ keepSlot: (slot) => !predicate(slot) });
   return { slots: r.slots, seq: r.seq };
@@ -976,4 +1016,9 @@ async function recoverFrom({ accountIdB64, keyset: srcKeyset, vault: srcVault, r
 export async function wipeThisDevice() {
   await session.lock();
   await store.wipe();
+  // ★ 端末の身元（deviceId と端末秘密）も一緒に捨てる。
+  //   残すと、復元後の「この端末を追加」で **同じ (credId, deviceId) のスロットが
+  //   まだ生きている** ため「既に登録されています」になり、案内どおりの経路が
+  //   行き止まりになる（監査で検出）。消せば普通に新しいスロットとして登録できる。
+  await forgetDevice();
 }

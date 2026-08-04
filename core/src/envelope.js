@@ -478,9 +478,9 @@ export function newRecoverySlot({ vrk, accountId, keyEpoch, now }) {
 // ---------------------------------------------------------------------------
 
 /**
- * 解錠経路の不変条件。**唯一の定義**。ここ以外に同じ判定を書かない。
+ * 解錠経路の**レコード**の不変条件。**唯一の定義**。ここ以外に同じ判定を書かない。
  *
- *  1. 解錠経路は常に2つ以上
+ *  1. 解錠経路のレコードは常に2つ以上
  *  2. そのうち少なくとも1つは復旧キット（オフラインの根）
  *  3. そのうち少なくとも1つはパスキー（日常の入口）
  *
@@ -488,16 +488,25 @@ export function newRecoverySlot({ vrk, accountId, keyEpoch, now }) {
  *   復旧は「失った鍵を全部落としてから新しい鍵を足す」順になるため、
  *   途中で必ずスロットが1個になる。途中で弾くと **復旧が原理的に不可能**になる。
  *   （実際にこのバグを作り込み、復旧の統合テストで検出した）
+ *
+ * ★ ここが数えるのは「レコードがあるか」であって「**開けるか**」ではない。
+ *   ここでは開けるかを判定できない——他の端末のスロットを開く鍵は手元に無いため。
+ *   だから死んだレコード（その端末のデータを消した／OSからパスキーを削除した等）が
+ *   残っていると、この検査も UI も「経路が2つある」と言ったまま、
+ *   利用者は**唯一生きているパスキーを失効できてしまう**（監査で検出）。
+ *   → 「この端末で実際に開いた実績」は localstore が覚えていて、
+ *     失効の直前に vaultclient/UI がそちらで追加確認する。名前を records にしてあるのは
+ *     ここに強い意味を期待させないため。
  */
 export function assertUnlockInvariant(slots, where = 'operation') {
   if (!Array.isArray(slots) || slots.length < 2) {
-    throw new Error(`${where}: refusing to leave fewer than 2 unlock slots`);
+    throw new Error(`${where}: refusing to leave fewer than 2 unlock slot records`);
   }
   if (!slots.some((s) => s.type === SLOT_RECOVERY)) {
-    throw new Error(`${where}: refusing to leave the account without a recovery slot`);
+    throw new Error(`${where}: refusing to leave the account without a recovery slot record`);
   }
   if (!slots.some((s) => s.type === SLOT_PASSKEY)) {
-    throw new Error(`${where}: refusing to leave the account without a passkey slot`);
+    throw new Error(`${where}: refusing to leave the account without a passkey slot record`);
   }
 }
 

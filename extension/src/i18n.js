@@ -386,9 +386,42 @@ const M = {
     ja: '⚠️ 復旧キットを長時間開いたままです。まもなく自動ロックします。先に印刷か書き写しを終えてください。',
     en: '⚠️ The recovery kit has been open a long time. Auto-lock will resume shortly — finish printing or copying it now.',
   },
-  draftRestored: {
-    ja: '自動ロック前に編集していた内容を戻しました。保存し直してください。',
-    en: 'Restored what you were editing before the auto-lock. Save it again.',
+  alreadyHasVault: {
+    ja:
+      'この端末には既に保管庫があります。新しく作ると別の保管庫になります。' +
+      'いまの保管庫を開くには「パスキーで解錠」を、' +
+      '別の端末の保管庫を持ってくるには「バックアップから復元」を使ってください。',
+    en:
+      'This device already has a vault. Creating one would make a different vault. ' +
+      'Use "Unlock with passkey" to open this one, or "Restore from backup" to bring in another device’s vault.',
+  },
+  draftDiscarded: {
+    ja:
+      '自動ロック前に編集していた項目を開き直しました。' +
+      '**書きかけの変更は残っていません**（ロック中に平文を持ち続けないため）。',
+    en:
+      'Reopened the item you were editing. **Unsaved changes were not kept** — ' +
+      'holding your plaintext through a lock would defeat the lock.',
+  },
+  confirmRevokeLastLive: {
+    ja:
+      '⚠️ これを失効させると、**この端末で実際に開けたパスキーが1本も残りません**。\n\n' +
+      '一覧に他のパスキーが並んでいても、その端末のデータを消していたり、\n' +
+      'OS からパスキーを削除していると、記録が残っているだけで実際には開けません。\n\n' +
+      '他の端末で今も開けることを確認してから進めてください。続けますか？',
+    en:
+      '⚠️ Revoking this leaves **no passkey that has ever opened the vault on this device**.\n\n' +
+      'Other passkeys may be listed, but a record is not proof: a device whose data was cleared, ' +
+      'or a passkey deleted from the OS, still appears here and cannot open anything.\n\n' +
+      'Confirm another device can still open the vault first. Continue?',
+  },
+  revokeAbortedUseRecovery: {
+    ja:
+      '失効を中止しました。解錠中に侵害された端末は失効では追い出せません。' +
+      '「バックアップから復元」→「完全復旧」で鍵一式を作り直してください。',
+    en:
+      'Revoke cancelled. Revoking cannot evict an attacker who had the vault key. ' +
+      'Use "Restore from backup" → "Full recovery" to mint an entirely new key set.',
   },
   slotsChangedConfirm: {
     ja: (n, list) =>

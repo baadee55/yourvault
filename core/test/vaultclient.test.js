@@ -92,6 +92,24 @@ test('★ 別の画面が先に保存していたら、上書きせずに Confli
   assert.equal(st.vault.seq, 2, '画面B の保存が書き込まれてしまっている');
 });
 
+// @guards-removal extension/src/localstore.js :: else await putAllIfSeq(expectSeq, entries);
+test('★ 同時に保存されても、片方が黙って消えない', async () => {
+  // 読み（seq 取得）と書きの間に sealVault があり、ML-DSA の署名で数十msかかる。
+  // その窓で別のタブが書くと、以前は **両方が成功を返して片方の中身だけが残った**。
+  resetDevice();
+  await seed([newItem({ name: 'orig', password: 'p' })]);
+
+  const results = await Promise.allSettled([
+    vc.save([newItem({ name: 'fromA', password: 'a' })], {}, 1),
+    vc.save([newItem({ name: 'fromB', password: 'b' })], {}, 1),
+  ]);
+  const ok = results.filter((r) => r.status === 'fulfilled');
+  assert.equal(ok.length, 1, `両方成功している＝片方の変更が黙って消えた（${ok.length} 件成功）`);
+
+  const st = await store.loadState();
+  assert.equal(st.vault.seq, 2);
+});
+
 test('baseSeq を渡し忘れたら実装ミスとして落とす', async () => {
   resetDevice();
   await seed();

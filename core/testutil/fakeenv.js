@@ -15,15 +15,39 @@
  *   パスキーが要る経路は core の関数で状態を組み立ててから検証する。
  */
 
-/** ごく小さい IndexedDB。get / put / delete と、トランザクションの完了通知だけ。 */
+/**
+ * 小さい IndexedDB。
+ *
+ * ★ 実物に寄せてある性質（**ここに頼って壊れないようにしている**ので手を抜かない）
+ *   1. 同じストアに対する readwrite トランザクションは **直列に**動く。
+ *      重なると「読んだ時と同じ版か」を確かめてから書く意味が消え、
+ *      2つのタブが同時に保存して片方の中身だけが残る。
+ *   2. 書き込みは **コミットまで見えない**（同じ tx の中からだけ見える）。
+ *   3. `abort()` があり、そのトランザクションの書き込みは**捨てられる**。
+ *
+ *   以前はどれも模擬しておらず、`put` が即座に本体へ書き込んでいた。
+ *   その状態で「同時保存を防いだ」と主張するテストを書いても、何も確かめていない。
+ */
+const DELETED = Symbol('deleted');
+
 class FakeIDB {
   constructor() {
     this.stores = new Map();
+    this.tails = new Map(); // ストアごとの直列化キュー
   }
 
   _store(name) {
     if (!this.stores.has(name)) this.stores.set(name, new Map());
     return this.stores.get(name);
+  }
+
+  /** そのストアの readwrite を1つずつにするためのロック */
+  _lock(name) {
+    const prev = this.tails.get(name) ?? Promise.resolve();
+    let release;
+    const mine = new Promise((r) => (release = r));
+    this.tails.set(name, prev.then(() => mine));
+    return { acquired: prev, release };
   }
 
   open(_name, _version) {
@@ -32,34 +56,78 @@ class FakeIDB {
       objectStoreNames: { contains: (n) => this.stores.has(n) },
       createObjectStore: (n) => this._store(n),
       close: () => {},
-      transaction: (name, _mode) => {
-        const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+      transaction: (name, mode = 'readonly') => {
         const store = this._store(name);
-        const finish = () => queueMicrotask(() => tx.oncomplete?.());
+        const rw = mode === 'readwrite';
+        const lock = rw ? this._lock(name) : { acquired: Promise.resolve(), release: () => {} };
+        const buffer = new Map(); // コミットまで本体へ書かない
+        let pending = 0;
+        let aborted = false;
+        let settled = false;
+
+        const tx = { oncomplete: null, onerror: null, onabort: null, error: null };
+
+        const settle = () => {
+          if (settled || pending > 0) return;
+          settled = true;
+          if (aborted) {
+            lock.release();
+            queueMicrotask(() => tx.onabort?.());
+            return;
+          }
+          for (const [k, v] of buffer) {
+            if (v === DELETED) store.delete(k);
+            else store.set(k, v);
+          }
+          lock.release();
+          queueMicrotask(() => tx.oncomplete?.());
+        };
+
+        // 要求はロックを取ってから実行する。exec の中で更に要求が積まれても拾えるよう、
+        // pending を減らすのは exec を呼んだ後にする。
+        const run = (exec) => {
+          pending++;
+          lock.acquired.then(() => {
+            if (aborted) {
+              pending--;
+              queueMicrotask(settle);
+              return;
+            }
+            exec();
+            pending--;
+            queueMicrotask(settle);
+          });
+        };
+
+        const view = (k) => (buffer.has(k) ? (buffer.get(k) === DELETED ? undefined : buffer.get(k)) : store.get(k));
+
+        tx.abort = () => {
+          aborted = true;
+          buffer.clear();
+          queueMicrotask(settle);
+        };
         tx.objectStore = () => ({
           get: (k) => {
-            const r = { result: store.get(k), onsuccess: null, onerror: null };
-            queueMicrotask(() => {
+            const r = { result: undefined, onsuccess: null, onerror: null };
+            run(() => {
+              r.result = view(k);
               r.onsuccess?.();
-              finish();
             });
             return r;
           },
           put: (v, k) => {
-            store.set(k, v);
             const r = { onsuccess: null, onerror: null };
-            queueMicrotask(() => {
+            run(() => {
+              buffer.set(k, v);
               r.onsuccess?.();
-              finish();
             });
             return r;
           },
           delete: (k) => {
-            store.delete(k);
             const r = { onsuccess: null, onerror: null };
-            queueMicrotask(() => {
+            run(() => {
+              buffer.set(k, DELETED);
               r.onsuccess?.();
-              finish();
             });
             return r;
           },

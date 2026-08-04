@@ -162,12 +162,16 @@ function wipeLocalState() {
     if (el) el.innerHTML = '';
   }
 
-  // 編集中なら下書きを預かってから空にする
+  // 編集中なら下書きを預かってから空にする。
+  //
+  // ★ ただし **秘密は預からない**（監査で検出）。
+  //   入力欄を空にしても、パスワード・TOTP・メモを JS 側に移し替えていたら
+  //   ロックした意味がない。席を離れた間、タブの寿命ぶんずっと平文が生きている。
+  //   ここで守りたいのは「長いメモを書いている最中に全部消える」ことなので、
+  //   **どの項目を編集していたか**だけ覚えて、中身は捨てる。
+  //   解錠し直したら、保存済みの内容からその項目を開き直す。
   const dlgItem = $('dlg-item');
-  if (dlgItem?.open) {
-    editorDraft = { id: editingId };
-    for (const id of EDITOR_FIELDS) editorDraft[id] = $(id)?.value ?? '';
-  }
+  if (dlgItem?.open) editorDraft = { id: editingId };
   editingId = null;
 
   for (const id of ['filter', 'rec-key', 'imp-pass', ...EDITOR_SECRET_FIELDS]) {
@@ -182,18 +186,17 @@ function wipeLocalState() {
   }
 }
 
-/** 解錠し直したら、預かっていた下書きを戻す。 */
+/**
+ * 解錠し直したら、編集していた項目を **保存済みの内容から** 開き直す。
+ * ロック中に平文を持ち回らないため、書きかけの変更は復元しない（そう伝える）。
+ */
 function restoreEditorDraft() {
   if (!editorDraft) return;
-  const d = editorDraft;
+  const { id } = editorDraft;
   editorDraft = null;
-  editingId = d.id;
-  for (const id of EDITOR_FIELDS) {
-    const el = $(id);
-    if (el) el.value = d[id] ?? '';
-  }
-  $('dlg-item')?.showModal();
-  banner(t('draftRestored'), 'warn');
+  if (!items.some((x) => x.id === id)) return; // 新規作成の途中だった場合は何も開かない
+  openItem(id);
+  banner(t('draftDiscarded'), 'warn');
 }
 
 chrome.storage.session.onChanged.addListener((changes) => {
@@ -323,12 +326,25 @@ async function renderSlots() {
         guard(t('rotating'), async () => {
           const passkeys = s.keyset.slots.filter((x) => x.type === 'passkey');
           if (passkeys.length <= 1) throw new Error(t('lastPasskey'));
+          const match = (x) => x.type === 'passkey' && x.credId === slot.credId && x.deviceId === slot.deviceId;
+
+          // ★ レコード数（上の passkeys.length）は「開ける経路の数」ではない。
+          //   死んだレコードが残っていると「2つある」と表示したまま
+          //   唯一生きたパスキーを失効できるので、実績で追加確認する。
+          const pre = await vc.revokePreflight(match);
+          if (pre.losingAllOpened && !confirm(t('confirmRevokeLastLive'))) return;
+
           if (!confirm(isMine ? t('confirmRevokeSelf') : t('confirmRevoke'))) return;
           // ★ 失効は「鍵を作り直す」操作だが、既に保管庫の鍵を握られていた場合は
           //   追い出せない（ローテーションが、保存されている宛先をそのまま信じるため）。
           //   ここで一度だけ問い、該当するなら完全復旧へ誘導する。
-          if (confirm(t('confirmRevokeCompromised'))) return;
-          const rv = await vc.revokeSlot((x) => x.type === 'passkey' && x.credId === slot.credId && x.deviceId === slot.deviceId);
+          //   ★ 以前は confirm の OK が「中止」を意味していて（極性が逆）、
+          //     しかも中止しても何も表示されなかった。Enter 連打で黙って何も起きない。
+          if (confirm(t('confirmRevokeCompromised'))) {
+            banner(t('revokeAbortedUseRecovery'), 'warn');
+            return;
+          }
+          const rv = await vc.revokeSlot(match);
           if (rv.seq !== null) loadedSeq = rv.seq;
           banner(t('revokedOk'));
           await renderSlots();
@@ -479,15 +495,21 @@ function showKit(kitText, archive) {
     //   画面に出したまま保管庫が解錠され続ける。書き写すのに要る時間だけ延ばす。
     const KIT_KEEPALIVE_LIMIT_MS = 30 * 60_000;
     const keepAliveUntil = Date.now() + KIT_KEEPALIVE_LIMIT_MS;
-    kitKeepAlive = setInterval(() => {
-      if (Date.now() > keepAliveUntil) {
-        clearInterval(kitKeepAlive);
-        kitKeepAlive = null;
-        banner(t('kitKeepAliveExpired'), 'warn');
-        return;
-      }
-      session.touch().catch(() => {});
-    }, 60_000);
+    // ★ 刻みは自動ロック時間の半分（最大30秒）。60秒固定にすると、
+    //   自動ロックを1分にしている人は **最初の1回目でロックしてしまう**
+    //   （touch は「期限を過ぎていたら延ばさずに消す」ため。監査で検出）。
+    session.lockMinutes().then((min) => {
+      const tick = Math.max(5_000, Math.min(30_000, (min * 60_000) / 2));
+      kitKeepAlive = setInterval(() => {
+        if (Date.now() > keepAliveUntil) {
+          clearInterval(kitKeepAlive);
+          kitKeepAlive = null;
+          banner(t('kitKeepAliveExpired'), 'warn');
+          return;
+        }
+        session.touch().catch(() => {});
+      }, tick);
+    });
     session.touch().catch(() => {});
 
     // ★ Escape で閉じさせない。
@@ -583,7 +605,17 @@ $('btn-unlock').addEventListener('click', () =>
   }),
 );
 
-$('btn-register').addEventListener('click', () => show('s-register'));
+$('btn-register').addEventListener('click', async () => {
+  // ★ 既に保管庫がある端末で「新しく作る」を押させない。
+  //   押せた場合、パスキー（＝消せない常駐 credential）を1つ作ってから
+  //   保存の直前で止まり、開発者向けの内部メッセージがそのまま画面に出ていた
+  //   （既存の保管庫は無事だが、押した人には何が起きたか分からない。監査で検出）。
+  if (await vc.hasAccount()) {
+    banner(t('alreadyHasVault'), 'warn');
+    return;
+  }
+  show('s-register');
+});
 $('reg-back').addEventListener('click', () => show('s-locked'));
 $('btn-restore').addEventListener('click', async () => {
   show('s-recover');

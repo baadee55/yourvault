@@ -81,6 +81,32 @@ function digestOf(accountId, keyset, vault) {
 }
 
 /**
+ * キー順に依存しないダイジェスト（照合の予備）。
+ *
+ * ★ なぜ要るか
+ *   `digestOf` は `JSON.stringify` のキー順に依存する。ところがこのファイルは
+ *   「クラウドにも USB にも置いてよい」と案内している一方、JSON を扱う道具
+ *   （`jq -S`、`json.dumps(sort_keys=True)`、整形して保存するエディタ等）は
+ *   キー順を平気で変える。すると中身が1バイトも壊れていないのに
+ *   **「ファイルが壊れています。別のコピーを試してください」で復元不能**になる
+ *   （監査で実測。署名は通ることも確認済み）。
+ *   既に書き出したファイルは元の順序のダイジェストを持っているので、
+ *   `digestOf` は変えずに、不一致のときだけこちらでもう一度照合する。
+ */
+function digestSorted(accountId, keyset, vault) {
+  const sortKeys = (v) => {
+    if (Array.isArray(v)) return v.map(sortKeys);
+    if (v && typeof v === 'object') {
+      const out = {};
+      for (const k of Object.keys(v).sort()) out[k] = sortKeys(v[k]);
+      return out;
+    }
+    return v;
+  };
+  return toB64url(sha256(u8(JSON.stringify(sortKeys([accountId, keyset, vault ?? null])))));
+}
+
+/**
  * バックアップファイルの中身を作る。
  * @param {Object} p
  * @param {string} p.accountId base64url
@@ -182,7 +208,8 @@ export function parseArchive(text) {
   // 転送事故の検出（古いファイルには digest が無いこともあるので、あれば見る）
   if (typeof doc.digest === 'string') {
     const want = digestOf(doc.accountId, doc.keyset, doc.vault ?? null);
-    if (doc.digest !== want) {
+    // キー順を変える道具を通っただけの場合も救う（中身は1バイトも変わっていない）
+    if (doc.digest !== want && doc.digest !== digestSorted(doc.accountId, doc.keyset, doc.vault ?? null)) {
       throw new ArchiveError(
         'バックアップファイルが途中で壊れています（ダイジェスト不一致）。別のコピーを試してください。',
         'corrupt',
